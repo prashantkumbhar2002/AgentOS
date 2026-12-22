@@ -16,3 +16,8 @@ toml = "1.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# Test fixture: a small MCP server that the integration tests run behind the gateway.
+[[bin]]
+name = "fake-mcp-server"
+path = "src/bin/fake_mcp_server.rs"
