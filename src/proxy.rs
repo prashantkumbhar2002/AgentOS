@@ -22,8 +22,8 @@ use crate::audit::{AuditRecord, Outcome};
 use crate::cache::{Cache, cache_key};
 use crate::config::Config;
 use crate::message::{
-    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, result_reply,
-    rpc_error_reply, tool_error_reply, with_id,
+    INVALID_PARAMS, INVALID_REQUEST, Id, Kind, Message, PARSE_ERROR, SERVER_EXITED,
+    cancelled_notification, result_reply, rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
 
@@ -144,6 +144,8 @@ impl Core {
     // ---- Messages from the client ----
 
     fn on_client_message(&mut self, message: Message, now: Instant) -> Vec<Action> {
+        let names_tool_call =
+            message.value.get("method").and_then(Value::as_str) == Some("tools/call");
         match &message.kind {
             Kind::Batch => {
                 // Looking inside a batch would mean splitting it and joining the
@@ -155,31 +157,58 @@ impl Core {
                 );
                 vec![Action::ToClient(reply)]
             }
-            Kind::Request { id, method } => {
+            Kind::Request { id, method } if method == "tools/call" => {
                 let id = id.clone();
                 match message.tool_call() {
-                    Some((tool, arguments)) if method == "tools/call" => {
-                        self.start_call(id, tool, arguments, message, now)
-                    }
-                    _ => {
-                        let pending = if method == "tools/list" {
-                            Pending::FilterToolList
-                        } else {
-                            Pending::Forward
-                        };
-                        self.pending.insert(id, pending);
-                        vec![Action::ToServer(message.raw)]
+                    Some((tool, arguments)) => self.start_call(id, tool, arguments, message, now),
+                    None => {
+                        // Without a tool name there is nothing to check against
+                        // policy, so the request does not go through.
+                        let reply = rpc_error_reply(
+                            Some(&id),
+                            INVALID_PARAMS,
+                            "tools/call needs a tool name in params.name",
+                        );
+                        let warning = "refused a tools/call request without a tool name";
+                        vec![Action::ToClient(reply), Action::Warn(warning.to_string())]
                     }
                 }
+            }
+            Kind::Request { id, method } => {
+                let pending = if method == "tools/list" {
+                    Pending::FilterToolList
+                } else {
+                    Pending::Forward
+                };
+                self.pending.insert(id.clone(), pending);
+                vec![to_server(&message)]
             }
             Kind::Notification { method } if method == "notifications/cancelled" => {
                 self.on_client_cancel(message, now)
             }
-            _ if message.value.get("method").and_then(Value::as_str) == Some("tools/call") => {
+            // A `tools/call` that is not a proper request: no id, or an id of the wrong type.
+            Kind::Notification { .. } | Kind::Other if names_tool_call => {
                 self.drop_call_without_id(&message)
             }
-            _ => vec![Action::ToServer(message.raw)],
+            Kind::Notification { .. } | Kind::Response { .. } => vec![to_server(&message)],
+            Kind::Other => self.reject_unreadable(&message),
         }
+    }
+
+    /// Refuses a client line that is not one JSON-RPC message.
+    ///
+    /// The gateway cannot judge what it cannot read. If it passed such a line
+    /// on, a server that reads the line differently could find a tool call in it.
+    fn reject_unreadable(&self, message: &Message) -> Vec<Action> {
+        let (code, problem) = if message.value.is_null() {
+            (PARSE_ERROR, "the line is not valid JSON")
+        } else {
+            (INVALID_REQUEST, "the line is not a JSON-RPC message")
+        };
+        vec![
+            Action::ToClient(rpc_error_reply(None, code, problem)),
+            Action::Warn(format!("refused a client line: {problem}")),
+        ]
     }
 
     fn start_call(
@@ -253,8 +282,7 @@ impl Core {
             .insert(call.server_id.clone(), number);
         self.calls.insert(number, call);
 
-        // The first attempt goes out exactly as the client wrote it.
-        let mut actions = vec![Action::ToServer(message.raw)];
+        let mut actions = vec![to_server(&message)];
         if let Some(after) = timeout {
             actions.push(Action::StartTimer {
                 call: number,
@@ -276,7 +304,7 @@ impl Core {
             .find(|(_, call)| Some(&call.client_id) == cancelled_id.as_ref())
             .map(|(number, _)| *number);
         let Some(number) = number else {
-            return vec![Action::ToServer(message.raw)];
+            return vec![to_server(&message)];
         };
 
         let was_in_flight = !self.calls[&number].waiting_for_retry;
@@ -292,7 +320,7 @@ impl Core {
             cancel["params"]["requestId"] = json!(call.server_id);
             cancel.to_string()
         } else {
-            message.raw
+            message.value.to_string()
         };
         vec![
             Action::ToServer(line),
@@ -545,6 +573,16 @@ impl Core {
     }
 }
 
+/// Sends a client message on, in the form the gateway read it.
+///
+/// The server gets the gateway's own serialization of the message, never the
+/// client's bytes. So the server reads exactly what policy judged: one line,
+/// one object, no duplicate keys. Server messages are different. They go to
+/// the client byte for byte, because nothing is decided on them.
+fn to_server(message: &Message) -> Action {
+    Action::ToServer(message.value.to_string())
+}
+
 /// Reads the outcome of a call from the server's response.
 fn outcome_of(response: &Value) -> (Outcome, Option<String>) {
     if let Some(error) = response.get("error") {
@@ -616,24 +654,31 @@ mod tests {
     }
 
     #[test]
-    fn forwards_unknown_request_unchanged() {
+    fn forwards_unknown_request() {
         let mut core = core();
-        let line = r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_string();
-        let actions = core.handle(Event::FromClient(line.clone()), Instant::now());
-        assert_eq!(actions, [Action::ToServer(line)]);
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#;
+        let actions = core.handle(Event::FromClient(line.to_string()), Instant::now());
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            to_server_json(&actions),
+            serde_json::from_str::<Value>(line).unwrap()
+        );
     }
 
     #[test]
-    fn forwards_notifications_unchanged() {
+    fn forwards_notifications() {
         let mut core = core();
-        let from_client = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string();
+        let from_client = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let from_server =
             r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#.to_string();
         let now = Instant::now();
+        let to_server = core.handle(Event::FromClient(from_client.to_string()), now);
+        assert_eq!(to_server.len(), 1);
         assert_eq!(
-            core.handle(Event::FromClient(from_client.clone()), now),
-            [Action::ToServer(from_client)]
+            to_server_json(&to_server),
+            serde_json::from_str::<Value>(from_client).unwrap()
         );
+        // The server's lines reach the client byte for byte.
         assert_eq!(
             core.handle(Event::FromServer(from_server.clone()), now),
             [Action::ToClient(from_server)]
@@ -641,20 +686,22 @@ mod tests {
     }
 
     #[test]
-    fn forwards_server_request_and_client_response_unchanged() {
+    fn forwards_server_request_and_client_response() {
         let mut core = core();
         let request =
             r#"{"jsonrpc":"2.0","id":"s1","method":"sampling/createMessage","params":{}}"#
                 .to_string();
-        let response = r#"{"jsonrpc":"2.0","id":"s1","result":{}}"#.to_string();
+        let response = r#"{"jsonrpc":"2.0","id":"s1","result":{}}"#;
         let now = Instant::now();
         assert_eq!(
             core.handle(Event::FromServer(request.clone()), now),
             [Action::ToClient(request)]
         );
+        let to_server = core.handle(Event::FromClient(response.to_string()), now);
+        assert_eq!(to_server.len(), 1);
         assert_eq!(
-            core.handle(Event::FromClient(response.clone()), now),
-            [Action::ToServer(response)]
+            to_server_json(&to_server),
+            serde_json::from_str::<Value>(response).unwrap()
         );
     }
 
@@ -758,17 +805,100 @@ mod tests {
     }
 
     #[test]
-    fn forwards_non_json_lines_unchanged() {
+    fn forwards_non_json_server_line_unchanged() {
         let mut core = core();
-        let now = Instant::now();
         assert_eq!(
-            core.handle(Event::FromServer("not json".into()), now),
+            core.handle(Event::FromServer("not json".into()), Instant::now()),
             [Action::ToClient("not json".into())]
         );
-        assert_eq!(
-            core.handle(Event::FromClient("not json".into()), now),
-            [Action::ToServer("not json".into())]
+    }
+
+    // ---- The client side fails closed ----
+    //
+    // The server must receive exactly what the gateway read. A line the
+    // gateway cannot read is refused, so no parser difference between the
+    // gateway and the server can carry a call past policy.
+
+    fn rejection_code(actions: &[Action]) -> Value {
+        let replies = to_client_json(actions);
+        assert_eq!(replies.len(), 1, "expected one reply in {actions:?}");
+        assert_eq!(replies[0]["id"], Value::Null);
+        replies[0]["error"]["code"].clone()
+    }
+
+    #[test]
+    fn rejects_client_line_that_is_not_json() {
+        let mut core = core();
+        let actions = core.handle(Event::FromClient("not json".into()), Instant::now());
+        assert!(!sent_to_server(&actions));
+        assert_eq!(rejection_code(&actions), -32700);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Warn(_)))
         );
+    }
+
+    #[test]
+    fn rejects_two_messages_on_one_client_line() {
+        // A server that also splits lines at a carriage return would read the
+        // second message as a call of its own.
+        let mut core = core_with(DENY_DELETE);
+        let line = format!(
+            "{}\r{}",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            call_line(7, "delete_file", json!({}))
+        );
+        let actions = core.handle(Event::FromClient(line), Instant::now());
+        assert!(!sent_to_server(&actions));
+        assert_eq!(rejection_code(&actions), -32700);
+    }
+
+    #[test]
+    fn rejects_client_json_that_is_not_a_message() {
+        let mut core = core();
+        let now = Instant::now();
+        for line in [
+            "42",
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            // `Method` is not `method`. A lenient server might disagree.
+            r#"{"jsonrpc":"2.0","id":1,"Method":"tools/call","params":{"name":"echo"}}"#,
+        ] {
+            let actions = core.handle(Event::FromClient(line.to_string()), now);
+            assert!(!sent_to_server(&actions), "forwarded {line}");
+            assert_eq!(rejection_code(&actions), -32600, "for {line}");
+        }
+    }
+
+    #[test]
+    fn client_message_reaches_the_server_as_the_gateway_read_it() {
+        let mut core = core();
+        // Two `method` keys. The gateway reads the last one. A server that
+        // reads the first would see a tool call.
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping","params":{"name":"echo"}}"#;
+        let actions = core.handle(Event::FromClient(line.to_string()), Instant::now());
+        assert_eq!(
+            actions,
+            [Action::ToServer(
+                r#"{"id":1,"jsonrpc":"2.0","method":"ping","params":{"name":"echo"}}"#.into()
+            )]
+        );
+    }
+
+    #[test]
+    fn client_numbers_reach_the_server_digit_for_digit() {
+        let mut core = core();
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"big":12345678901234567890123456789,"price":1.10}}}"#;
+        let actions = core.handle(Event::FromClient(line.to_string()), Instant::now());
+        let Action::ToServer(sent) = &actions[0] else {
+            panic!("expected ToServer")
+        };
+        assert!(
+            sent.contains("12345678901234567890123456789"),
+            "sent: {sent}"
+        );
+        assert!(sent.contains("1.10"), "sent: {sent}");
     }
 
     #[test]
@@ -805,20 +935,21 @@ mod tests {
     }
 
     #[test]
-    fn forwards_tool_call_without_name_untracked() {
+    fn rejects_tool_call_without_tool_name() {
         let mut core = core();
         let now = Instant::now();
-        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#.to_string();
-        assert_eq!(
-            core.handle(Event::FromClient(request.clone()), now),
-            [Action::ToServer(request)]
-        );
-        let response =
-            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no name"}}"#.to_string();
-        assert_eq!(
-            core.handle(Event::FromServer(response.clone()), now),
-            [Action::ToClient(response)]
-        );
+        for params in [json!({}), json!({"name": 7}), json!({"Name": "echo"})] {
+            let request =
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+            let actions = core.handle(Event::FromClient(request.to_string()), now);
+            assert!(!sent_to_server(&actions), "forwarded {request}");
+            let replies = to_client_json(&actions);
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], 1);
+            assert_eq!(replies[0]["error"]["code"], -32602);
+        }
+        // Nothing is left waiting for an answer.
+        assert_eq!(core.handle(Event::ServerClosed, now), []);
     }
 
     #[test]
@@ -929,10 +1060,11 @@ mod tests {
     fn tools_list_response_hides_denied_tools() {
         let mut core = core_with(DENY_DELETE);
         let now = Instant::now();
-        let request = r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#.to_string();
+        let request = r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#;
+        let forwarded = core.handle(Event::FromClient(request.to_string()), now);
         assert_eq!(
-            core.handle(Event::FromClient(request.clone()), now),
-            [Action::ToServer(request)]
+            to_server_json(&forwarded),
+            serde_json::from_str::<Value>(request).unwrap()
         );
 
         let response = tools_list_response(4, &["read_file", "delete_file", "delete_dir"]);

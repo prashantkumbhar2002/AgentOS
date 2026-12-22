@@ -485,3 +485,27 @@ async fn does_not_cache_without_a_ttl() {
     assert_eq!(text_of(&gateway.call(1, "counter", json!({})).await), "1");
     assert_eq!(text_of(&gateway.call(2, "counter", json!({})).await), "2");
 }
+
+// ---- The client side fails closed ----
+
+#[tokio::test]
+async fn refuses_a_client_line_it_cannot_read() {
+    let mut gateway = Session::gateway("[policy]\ndeny = [\"crash\"]").await;
+    // Two messages on one line, split by a carriage return. A server that
+    // treats a carriage return as a line end would run the second one.
+    let hidden_call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "crash", "arguments": {}}});
+    let line = format!(
+        "{}\r{hidden_call}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    );
+    gateway.send_raw(&line).await;
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await;
+
+    let refusal = gateway.recv().await;
+    assert_eq!(refusal["id"], Value::Null);
+    assert_eq!(refusal["error"]["code"], -32700);
+    assert_eq!(gateway.recv().await["id"], 2);
+}

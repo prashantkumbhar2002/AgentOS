@@ -3,18 +3,22 @@
 //! The gateway forwards most lines untouched, so a [`Message`] always keeps the
 //! original line next to its parsed form.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
+/// JSON-RPC error code for a line that is not JSON.
+pub const PARSE_ERROR: i64 = -32700;
 /// JSON-RPC error code for a message the gateway refuses to process.
 pub const INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC error code for a request whose parameters are unusable.
+pub const INVALID_PARAMS: i64 = -32602;
 /// JSON-RPC error code the gateway uses when the server process is gone.
 pub const SERVER_EXITED: i64 = -32000;
 
 /// A JSON-RPC request id. The protocol allows a number or a string.
 ///
 /// `untagged` makes serde write the bare number or string, with no wrapper.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum Id {
     Num(serde_json::Number),

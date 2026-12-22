@@ -190,6 +190,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_argument_numbers_digit_for_digit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let (handle, writer) = start(&path, CHANNEL_CAPACITY).await.unwrap();
+        let arguments: Value =
+            serde_json::from_str(r#"{"big":12345678901234567890123456789,"price":1.10}"#).unwrap();
+        handle.record(AuditRecord {
+            arguments: Some(arguments),
+            ..record("echo")
+        });
+        drop(handle);
+        writer.await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("12345678901234567890123456789"),
+            "line: {text}"
+        );
+        assert!(text.contains("1.10"), "line: {text}");
+    }
+
+    #[tokio::test]
     async fn appends_to_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
