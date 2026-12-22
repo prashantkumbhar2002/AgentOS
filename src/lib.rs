@@ -1,0 +1,7 @@
+//! MCP Gateway: a stdio proxy between an MCP client and an MCP server.
+//!
+//! Stdout carries protocol messages only. Every log line goes to stderr.
+#![deny(clippy::print_stdout)]
+
+pub mod framing;
+pub mod message;
