@@ -3,17 +3,26 @@
 //! [`Core::handle`] takes one [`Event`] and returns the [`Action`]s to perform.
 //! It never reads, writes, or sleeps. The `runtime` module does that.
 //! This split keeps every rule testable with plain function calls.
+//!
+//! The life of one tracked `tools/call`:
+//!
+//! ```text
+//! client request -> policy check -> attempt 1 in flight
+//!     answer ok / tool error  -> reply to client, done
+//!     JSON-RPC error, timeout -> retry allowed? wait, then attempt 2 in flight
+//!                                otherwise reply to client, done
+//! ```
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::audit::{AuditRecord, Outcome};
 use crate::config::Config;
 use crate::message::{
     INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, rpc_error_reply,
-    tool_error_reply,
+    tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
 
@@ -57,19 +66,26 @@ pub enum Action {
     },
 }
 
-/// A `tools/call` that the server has not answered yet.
+/// A `tools/call` that the gateway is still working on.
 struct Call {
     /// The id the client used. The reply to the client must carry it.
     client_id: Id,
-    /// The id the request carried to the server.
+    /// The id the current attempt carried to the server. The first attempt uses
+    /// the client's id. Later attempts use an id the gateway makes up, so an
+    /// answer always names the attempt it belongs to.
     server_id: Id,
     tool: String,
     arguments: Value,
     started: Instant,
-    /// Which attempt is in flight. The first one is 1.
+    /// The number of the current attempt. The first one is 1.
     attempt: u32,
     /// How long each attempt may take. `None` means no limit.
     timeout: Option<Duration>,
+    /// The request to send again after a failed attempt.
+    /// `None` when the config does not mark the tool for retry.
+    retry_request: Option<Value>,
+    /// `true` between a failed attempt and the next one. Nothing is in flight then.
+    waiting_for_retry: bool,
 }
 
 /// What to do with the response to a client request that is not a tracked call.
@@ -85,12 +101,12 @@ pub struct Core {
     /// The number the next tracked call gets. Starts at 1.
     next_call: u64,
     calls: HashMap<u64, Call>,
-    /// Finds a call by the id its request carried to the server.
+    /// Finds a call by the id its attempt in flight carried to the server.
     call_by_server_id: HashMap<Id, u64>,
     /// The other client requests that wait for a response.
     pending: HashMap<Id, Pending>,
-    /// Server-side ids of calls the gateway has given up on, with the tool name.
-    /// A response that still arrives for one of them is dropped.
+    /// Server-side ids of attempts the gateway has given up on, with the tool
+    /// name. A response that still arrives for one of them is dropped.
     abandoned: HashMap<Id, String>,
 }
 
@@ -114,9 +130,12 @@ impl Core {
             Event::FromServer(line) => self.on_server_message(Message::parse(line), now),
             Event::ServerClosed => self.server_closed(now),
             Event::Timeout { call, attempt } => self.on_timeout(call, attempt, now),
-            Event::ClientClosed | Event::Shutdown | Event::RetryDue { .. } => Vec::new(),
+            Event::RetryDue { call } => self.on_retry_due(call),
+            Event::ClientClosed | Event::Shutdown => Vec::new(),
         }
     }
+
+    // ---- Messages from the client ----
 
     fn on_client_message(&mut self, message: Message, now: Instant) -> Vec<Action> {
         match &message.kind {
@@ -134,7 +153,7 @@ impl Core {
                 let id = id.clone();
                 match message.tool_call() {
                     Some((tool, arguments)) if method == "tools/call" => {
-                        self.start_call(id, tool, arguments, message.raw, now)
+                        self.start_call(id, tool, arguments, message, now)
                     }
                     _ => {
                         let pending = if method == "tools/list" {
@@ -162,7 +181,7 @@ impl Core {
         client_id: Id,
         tool: String,
         arguments: Value,
-        raw: String,
+        message: Message,
         now: Instant,
     ) -> Vec<Action> {
         if let Decision::Deny(reason) = self.policy.check_call(&tool, &arguments) {
@@ -186,7 +205,10 @@ impl Core {
         let number = self.next_call;
         self.next_call += 1;
         let timeout = self.config.timeout_for(&tool);
-        // The first attempt goes out as the client wrote it, with the client's id.
+        let retry_request = self
+            .config
+            .retry_enabled(&tool)
+            .then(|| message.value.clone());
         let call = Call {
             server_id: client_id.clone(),
             client_id,
@@ -195,12 +217,15 @@ impl Core {
             started: now,
             attempt: 1,
             timeout,
+            retry_request,
+            waiting_for_retry: false,
         };
         self.call_by_server_id
             .insert(call.server_id.clone(), number);
         self.calls.insert(number, call);
 
-        let mut actions = vec![Action::ToServer(raw)];
+        // The first attempt goes out exactly as the client wrote it.
+        let mut actions = vec![Action::ToServer(message.raw)];
         if let Some(after) = timeout {
             actions.push(Action::StartTimer {
                 call: number,
@@ -211,30 +236,9 @@ impl Core {
         actions
     }
 
-    /// The timer of one attempt ran out. If that attempt is still in flight,
-    /// the gateway gives up on it and answers the client itself.
-    fn on_timeout(&mut self, number: u64, attempt: u32, now: Instant) -> Vec<Action> {
-        // The call may have finished, or moved on to another attempt.
-        if self
-            .calls
-            .get(&number)
-            .is_none_or(|call| call.attempt != attempt)
-        {
-            return Vec::new();
-        }
-        let call = self.abandon(number);
-        let limit_ms = call.timeout.unwrap_or_default().as_millis();
-        let text = format!("Tool \"{}\" timed out after {limit_ms} ms", call.tool);
-        vec![
-            // Tell the server to stop. It may answer anyway; `abandoned` covers that.
-            Action::ToServer(cancelled_notification(&call.server_id, "gateway timeout")),
-            Action::ToClient(tool_error_reply(&call.client_id, &text)),
-            Action::Audit(self.record(&call, Outcome::Timeout, call.attempt, None, now)),
-        ]
-    }
-
     /// The client cancels one of its requests. For a tracked call, the gateway
-    /// stops its own work on it: no timeout reply, and a late answer is dropped.
+    /// stops its own work on it: no retry, no timeout reply, and a late answer
+    /// is dropped.
     fn on_client_cancel(&mut self, message: Message, now: Instant) -> Vec<Action> {
         let cancelled_id = Id::from_value(&message.value["params"]["requestId"]);
         let number = self
@@ -245,23 +249,26 @@ impl Core {
         let Some(number) = number else {
             return vec![Action::ToServer(message.raw)];
         };
-        let call = self.abandon(number);
-        vec![
-            Action::ToServer(message.raw),
-            Action::Audit(self.record(&call, Outcome::Cancelled, call.attempt, None, now)),
-        ]
-    }
 
-    /// Stops tracking a call whose answer the gateway no longer wants.
-    fn abandon(&mut self, number: u64) -> Call {
+        let was_in_flight = !self.calls[&number].waiting_for_retry;
+        self.abandon_attempt(number);
         let call = self
             .calls
             .remove(&number)
-            .expect("the caller checked that the call exists");
-        self.call_by_server_id.remove(&call.server_id);
-        self.abandoned
-            .insert(call.server_id.clone(), call.tool.clone());
-        call
+            .expect("the call was found above");
+
+        // The server knows a retried attempt under the gateway's id, not the client's.
+        let line = if was_in_flight && call.server_id != call.client_id {
+            let mut cancel = message.value;
+            cancel["params"]["requestId"] = json!(call.server_id);
+            cancel.to_string()
+        } else {
+            message.raw
+        };
+        vec![
+            Action::ToServer(line),
+            Action::Audit(self.record(&call, Outcome::Cancelled, None, now)),
+        ]
     }
 
     /// A `tools/call` with no usable id cannot be answered, so it cannot be
@@ -279,6 +286,8 @@ impl Core {
         let warning = "dropped a tools/call message that has no usable id".to_string();
         vec![Action::Audit(record), Action::Warn(warning)]
     }
+
+    // ---- Messages from the server ----
 
     fn on_server_message(&mut self, message: Message, now: Instant) -> Vec<Action> {
         let Kind::Response { id } = &message.kind else {
@@ -303,13 +312,28 @@ impl Core {
                 _ => vec![Action::ToClient(message.raw)],
             };
         };
+
+        let (outcome, detail) = outcome_of(&message.value);
+        // Only a JSON-RPC error is retried. A result with `isError` is an
+        // answer from the tool, and asking again would give the same answer.
+        if outcome == Outcome::RpcError && self.can_retry(number) {
+            return self.schedule_retry(number);
+        }
+
         let call = self
             .calls
             .remove(&number)
             .expect("every indexed call is stored");
-        let (outcome, detail) = outcome_of(&message.value);
-        let record = self.record(&call, outcome, 1, detail, now);
-        vec![Action::ToClient(message.raw), Action::Audit(record)]
+        // A retried attempt carried a gateway id. The client gets its own id back.
+        let line = if call.server_id == call.client_id {
+            message.raw
+        } else {
+            with_id(&message.value, &call.client_id)
+        };
+        vec![
+            Action::ToClient(line),
+            Action::Audit(self.record(&call, outcome, detail, now)),
+        ]
     }
 
     /// Removes the tools that policy blocks by name from a `tools/list` response.
@@ -357,7 +381,6 @@ impl Core {
             actions.push(Action::Audit(self.record(
                 &call,
                 Outcome::ChildExited,
-                1,
                 None,
                 now,
             )));
@@ -365,11 +388,108 @@ impl Core {
         actions
     }
 
+    // ---- Timeouts and retries ----
+
+    /// The timer of one attempt ran out. If that attempt is still in flight,
+    /// the gateway gives up on it, then retries or answers the client itself.
+    fn on_timeout(&mut self, number: u64, attempt: u32, now: Instant) -> Vec<Action> {
+        // The call may have finished, failed already, or moved on to another attempt.
+        let in_flight = self
+            .calls
+            .get(&number)
+            .is_some_and(|call| call.attempt == attempt && !call.waiting_for_retry);
+        if !in_flight {
+            return Vec::new();
+        }
+
+        // Tell the server to stop. It may answer anyway; `abandoned` covers that.
+        let cancel = cancelled_notification(&self.calls[&number].server_id, "gateway timeout");
+        let mut actions = vec![Action::ToServer(cancel)];
+        self.abandon_attempt(number);
+
+        if self.can_retry(number) {
+            actions.extend(self.schedule_retry(number));
+            return actions;
+        }
+        let call = self
+            .calls
+            .remove(&number)
+            .expect("the call was found above");
+        let limit_ms = call.timeout.unwrap_or_default().as_millis();
+        let text = format!("Tool \"{}\" timed out after {limit_ms} ms", call.tool);
+        actions.push(Action::ToClient(tool_error_reply(&call.client_id, &text)));
+        actions.push(Action::Audit(self.record(
+            &call,
+            Outcome::Timeout,
+            None,
+            now,
+        )));
+        actions
+    }
+
+    /// The wait after a failed attempt is over: send the request again.
+    fn on_retry_due(&mut self, number: u64) -> Vec<Action> {
+        // The client may have cancelled the call while it waited.
+        let Some(call) = self.calls.get_mut(&number) else {
+            return Vec::new();
+        };
+        let (true, Some(request)) = (call.waiting_for_retry, &call.retry_request) else {
+            return Vec::new();
+        };
+        call.attempt += 1;
+        call.waiting_for_retry = false;
+        call.server_id = Id::Str(format!("gw-{number}-{}", call.attempt));
+        let line = with_id(request, &call.server_id);
+
+        let mut actions = vec![Action::ToServer(line)];
+        if let Some(after) = call.timeout {
+            actions.push(Action::StartTimer {
+                call: number,
+                attempt: call.attempt,
+                after,
+            });
+        }
+        self.call_by_server_id
+            .insert(call.server_id.clone(), number);
+        actions
+    }
+
+    /// Whether a failed attempt of this call may be followed by another.
+    fn can_retry(&self, number: u64) -> bool {
+        self.calls.get(&number).is_some_and(|call| {
+            call.retry_request.is_some() && call.attempt < self.config.retry.max_attempts
+        })
+    }
+
+    fn schedule_retry(&mut self, number: u64) -> Vec<Action> {
+        if let Some(call) = self.calls.get_mut(&number) {
+            call.waiting_for_retry = true;
+        }
+        let after = Duration::from_millis(self.config.retry.backoff_ms);
+        vec![Action::StartRetry {
+            call: number,
+            after,
+        }]
+    }
+
+    /// Gives up on the attempt in flight: its answer is no longer wanted.
+    /// Does nothing while the call waits for a retry, since nothing is in flight.
+    fn abandon_attempt(&mut self, number: u64) {
+        let call = &self.calls[&number];
+        if call.waiting_for_retry {
+            return;
+        }
+        self.call_by_server_id.remove(&call.server_id);
+        self.abandoned
+            .insert(call.server_id.clone(), call.tool.clone());
+    }
+
+    // ---- Audit helpers ----
+
     fn record(
         &self,
         call: &Call,
         outcome: Outcome,
-        attempts: u32,
         detail: Option<String>,
         now: Instant,
     ) -> AuditRecord {
@@ -378,7 +498,7 @@ impl Core {
             arguments: self.loggable(call.arguments.clone()),
             outcome,
             duration_ms: now.duration_since(call.started).as_millis() as u64,
-            attempts,
+            attempts: call.attempt,
             detail,
         }
     }
@@ -1142,6 +1262,374 @@ mod tests {
             t0 + ms(50),
         );
         assert_eq!(audits(&actions)[0].outcome, Outcome::Timeout);
+    }
+
+    // ---- Retries ----
+
+    const RETRY: &str = "[tools.flaky]\nretry = true\n[retry]\nmax_attempts = 3\nbackoff_ms = 200";
+    const RETRY_WITH_TIMEOUT: &str =
+        "[tools.flaky]\nretry = true\ntimeout_ms = 50\n[retry]\nmax_attempts = 3\nbackoff_ms = 200";
+
+    fn error_line(id: Value, message: &str) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
+            .to_string()
+    }
+
+    /// The single `ToServer` payload of the actions, parsed.
+    fn to_server_json(actions: &[Action]) -> Value {
+        let lines: Vec<&String> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ToServer(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "expected one ToServer in {actions:?}");
+        serde_json::from_str(lines[0]).unwrap()
+    }
+
+    /// A core whose `flaky` call, id 6, has failed once and waits for its retry.
+    fn core_waiting_for_retry(config_toml: &str, t0: Instant) -> Core {
+        let mut core = core_with(config_toml);
+        core.handle(
+            Event::FromClient(call_line(6, "flaky", json!({"fail_times": 2}))),
+            t0,
+        );
+        let actions = core.handle(Event::FromServer(error_line(json!(6), "flaky")), t0 + ms(5));
+        assert_eq!(
+            actions,
+            [Action::StartRetry {
+                call: 1,
+                after: ms(200)
+            }]
+        );
+        core
+    }
+
+    #[test]
+    fn rpc_error_schedules_retry() {
+        let mut core = core_with(RETRY);
+        let t0 = Instant::now();
+        let request = call_line(6, "flaky", json!({"fail_times": 2}));
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), t0),
+            [Action::ToServer(request)]
+        );
+        // Nothing goes to the client: the gateway will try again.
+        assert_eq!(
+            core.handle(Event::FromServer(error_line(json!(6), "flaky")), t0 + ms(5)),
+            [Action::StartRetry {
+                call: 1,
+                after: ms(200)
+            }]
+        );
+    }
+
+    #[test]
+    fn retry_resends_with_gateway_id() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        let actions = core.handle(Event::RetryDue { call: 1 }, t0 + ms(205));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            to_server_json(&actions),
+            json!({"jsonrpc": "2.0", "id": "gw-1-2", "method": "tools/call",
+                "params": {"name": "flaky", "arguments": {"fail_times": 2}}})
+        );
+    }
+
+    #[test]
+    fn retried_success_returns_client_id() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(205));
+
+        let response = json!({"jsonrpc": "2.0", "id": "gw-1-2",
+            "result": {"content": [{"type": "text", "text": "recovered"}]}});
+        let actions = core.handle(Event::FromServer(response.to_string()), t0 + ms(210));
+
+        assert_eq!(
+            to_client_json(&actions),
+            [json!({"jsonrpc": "2.0", "id": 6,
+                "result": {"content": [{"type": "text", "text": "recovered"}]}})]
+        );
+        assert_eq!(
+            audits(&actions),
+            [&AuditRecord {
+                tool: "flaky".into(),
+                arguments: Some(json!({"fail_times": 2})),
+                outcome: Outcome::Ok,
+                duration_ms: 210,
+                attempts: 2,
+                detail: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn gives_up_after_max_attempts() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        core.handle(Event::RetryDue { call: 1 }, t0);
+        assert_eq!(
+            core.handle(Event::FromServer(error_line(json!("gw-1-2"), "flaky")), t0),
+            [Action::StartRetry {
+                call: 1,
+                after: ms(200)
+            }]
+        );
+        let third = core.handle(Event::RetryDue { call: 1 }, t0);
+        assert_eq!(to_server_json(&third)["id"], "gw-1-3");
+
+        let actions = core.handle(Event::FromServer(error_line(json!("gw-1-3"), "flaky")), t0);
+        assert_eq!(
+            to_client_json(&actions),
+            [json!({"jsonrpc": "2.0", "id": 6, "error": {"code": -32000, "message": "flaky"}})]
+        );
+        let records = audits(&actions);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, Outcome::RpcError);
+        assert_eq!(records[0].attempts, 3);
+        assert_eq!(records[0].detail.as_deref(), Some("flaky"));
+        // The call is over.
+        assert_eq!(core.handle(Event::RetryDue { call: 1 }, t0), []);
+    }
+
+    #[test]
+    fn max_attempts_of_one_never_retries() {
+        let mut core = core_with("[tools.flaky]\nretry = true\n[retry]\nmax_attempts = 1");
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        let response = error_line(json!(6), "flaky");
+        let actions = core.handle(Event::FromServer(response.clone()), t0);
+        assert_eq!(actions[0], Action::ToClient(response));
+        assert_eq!(audits(&actions)[0].attempts, 1);
+    }
+
+    #[test]
+    fn tool_error_result_never_retries() {
+        let mut core = core_with(RETRY);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        let response = r#"{"jsonrpc":"2.0","id":6,"result":{"content":[],"isError":true}}"#;
+        let actions = core.handle(Event::FromServer(response.to_string()), t0);
+        assert_eq!(actions[0], Action::ToClient(response.to_string()));
+        assert_eq!(audits(&actions)[0].outcome, Outcome::ToolError);
+        assert_eq!(audits(&actions)[0].attempts, 1);
+    }
+
+    #[test]
+    fn unmarked_tool_never_retries() {
+        let mut core = core_with(RETRY);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "fail", json!({}))), t0);
+        let response = error_line(json!(6), "boom");
+        let actions = core.handle(Event::FromServer(response.clone()), t0);
+        assert_eq!(actions[0], Action::ToClient(response));
+        assert_eq!(audits(&actions)[0].outcome, Outcome::RpcError);
+    }
+
+    #[test]
+    fn timeout_schedules_retry_when_enabled() {
+        let mut core = core_with(RETRY_WITH_TIMEOUT);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+
+        let actions = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        assert_eq!(actions.len(), 2);
+        let cancel = to_server_json(&actions);
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], 6);
+        assert_eq!(
+            actions[1],
+            Action::StartRetry {
+                call: 1,
+                after: ms(200)
+            }
+        );
+    }
+
+    #[test]
+    fn retry_after_timeout_starts_a_new_timer() {
+        let mut core = core_with(RETRY_WITH_TIMEOUT);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+
+        let actions = core.handle(Event::RetryDue { call: 1 }, t0 + ms(250));
+        assert_eq!(actions.len(), 2);
+        assert_eq!(to_server_json(&actions)["id"], "gw-1-2");
+        assert_eq!(
+            actions[1],
+            Action::StartTimer {
+                call: 1,
+                attempt: 2,
+                after: ms(50)
+            }
+        );
+    }
+
+    #[test]
+    fn late_answer_to_a_timed_out_attempt_is_dropped_and_the_retry_goes_on() {
+        let mut core = core_with(RETRY_WITH_TIMEOUT);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+
+        let late = core.handle(
+            Event::FromServer(text_result_line(6, "slow answer")),
+            t0 + ms(60),
+        );
+        assert!(to_client_json(&late).is_empty());
+        assert_eq!(audits(&late)[0].outcome, Outcome::LateResponse);
+
+        let retry = core.handle(Event::RetryDue { call: 1 }, t0 + ms(250));
+        assert_eq!(to_server_json(&retry)["id"], "gw-1-2");
+    }
+
+    #[test]
+    fn final_timeout_replies_with_attempt_count() {
+        let mut core = core_with(RETRY_WITH_TIMEOUT);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(250));
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 2,
+            },
+            t0 + ms(300),
+        );
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(500));
+
+        let actions = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 3,
+            },
+            t0 + ms(550),
+        );
+        assert_eq!(actions.len(), 3);
+        assert_eq!(to_server_json(&actions)["params"]["requestId"], "gw-1-3");
+        let replies = to_client_json(&actions);
+        assert_eq!(replies[0]["id"], 6);
+        assert_eq!(
+            replies[0]["result"]["content"][0]["text"],
+            "Tool \"flaky\" timed out after 50 ms"
+        );
+        let records = audits(&actions);
+        assert_eq!(records[0].outcome, Outcome::Timeout);
+        assert_eq!(records[0].attempts, 3);
+        assert_eq!(records[0].duration_ms, 550);
+    }
+
+    #[test]
+    fn timer_of_a_failed_attempt_is_ignored_while_waiting_for_retry() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY_WITH_TIMEOUT, t0);
+        // Attempt 1 already failed with an error. Its timer fires afterwards.
+        assert_eq!(
+            core.handle(
+                Event::Timeout {
+                    call: 1,
+                    attempt: 1
+                },
+                t0 + ms(50)
+            ),
+            []
+        );
+        let retry = core.handle(Event::RetryDue { call: 1 }, t0 + ms(205));
+        assert_eq!(to_server_json(&retry)["id"], "gw-1-2");
+    }
+
+    #[test]
+    fn client_cancel_during_retry_rewrites_request_id() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(205));
+
+        let actions = core.handle(Event::FromClient(cancel_line(6)), t0 + ms(210));
+        assert_eq!(
+            to_server_json(&actions),
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": "gw-1-2", "reason": "user stopped"}})
+        );
+        let records = audits(&actions);
+        assert_eq!(records[0].outcome, Outcome::Cancelled);
+        assert_eq!(records[0].attempts, 2);
+
+        // The answer to the cancelled attempt is not forwarded.
+        let response = json!({"jsonrpc": "2.0", "id": "gw-1-2", "result": {"content": []}});
+        let late = core.handle(Event::FromServer(response.to_string()), t0 + ms(220));
+        assert!(to_client_json(&late).is_empty());
+    }
+
+    #[test]
+    fn client_cancel_while_waiting_drops_the_retry() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        let cancel = cancel_line(6);
+
+        let actions = core.handle(Event::FromClient(cancel.clone()), t0 + ms(100));
+        assert_eq!(actions[0], Action::ToServer(cancel));
+        let records = audits(&actions);
+        assert_eq!(records[0].outcome, Outcome::Cancelled);
+        assert_eq!(records[0].attempts, 1);
+
+        assert_eq!(core.handle(Event::RetryDue { call: 1 }, t0 + ms(205)), []);
+    }
+
+    #[test]
+    fn server_close_while_waiting_answers_the_call() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        let actions = core.handle(Event::ServerClosed, t0 + ms(100));
+        assert_eq!(
+            to_client_json(&actions),
+            [json!({"jsonrpc": "2.0", "id": 6, "error": {
+                "code": -32000, "message": "MCP server exited before it answered"}})]
+        );
+        assert_eq!(audits(&actions)[0].outcome, Outcome::ChildExited);
+        assert_eq!(core.handle(Event::RetryDue { call: 1 }, t0 + ms(205)), []);
+    }
+
+    #[test]
+    fn retry_due_for_unknown_call_is_ignored() {
+        let mut core = core_with(RETRY);
+        assert_eq!(core.handle(Event::RetryDue { call: 9 }, Instant::now()), []);
+    }
+
+    #[test]
+    fn retry_due_for_a_call_in_flight_is_ignored() {
+        let mut core = core_with(RETRY);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        assert_eq!(core.handle(Event::RetryDue { call: 1 }, t0), []);
     }
 
     #[test]

@@ -420,3 +420,42 @@ async fn forwards_client_cancel_and_sends_no_reply() {
         finished.stderr
     );
 }
+
+// ---- Milestone 3: retries ----
+
+#[tokio::test]
+async fn retries_flaky_tool() {
+    let config = "[tools.flaky]\nretry = true\n[retry]\nbackoff_ms = 10";
+    let mut gateway = Session::gateway(config).await;
+    let reply = gateway.call(1, "flaky", json!({"fail_times": 2})).await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(text_of(&reply), "recovered");
+
+    let finished = gateway.finish().await;
+    assert_eq!(finished.audit.len(), 1);
+    assert_eq!(finished.audit[0]["outcome"], "ok");
+    assert_eq!(finished.audit[0]["attempts"], 3);
+}
+
+#[tokio::test]
+async fn gives_up_on_flaky_tool_after_max_attempts() {
+    let config = "[tools.flaky]\nretry = true\n[retry]\nmax_attempts = 2\nbackoff_ms = 10";
+    let mut gateway = Session::gateway(config).await;
+    let reply = gateway.call(1, "flaky", json!({"fail_times": 5})).await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["message"], "flaky");
+
+    let finished = gateway.finish().await;
+    assert_eq!(finished.audit.len(), 1);
+    assert_eq!(finished.audit[0]["outcome"], "rpc_error");
+    assert_eq!(finished.audit[0]["attempts"], 2);
+}
+
+#[tokio::test]
+async fn does_not_retry_unmarked_tool() {
+    let mut gateway = Session::gateway("").await;
+    let reply = gateway.call(1, "flaky", json!({"fail_times": 2})).await;
+    assert_eq!(reply["error"]["message"], "flaky");
+    let finished = gateway.finish().await;
+    assert_eq!(finished.audit[0]["attempts"], 1);
+}
