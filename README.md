@@ -3,7 +3,7 @@
 A stdio proxy between an MCP client and an MCP server.
 
 Every message passes through the gateway. It records each tool call, applies policy to it, and protects the client from slow or failing tools.
-Messages it does not act on are forwarded as the original line, so it works with any MCP server and any protocol version.
+It acts only on `tools/call` and `tools/list`. All other messages pass through, so it works with any MCP server and any protocol version.
 
 ```
 MCP client  <-- stdio -->  mcp-gateway  <-- stdio -->  MCP server
@@ -32,7 +32,7 @@ The client starts the gateway as if it were the server. The gateway starts the r
 
 ## Audit log
 
-Each `tools/call` adds one line to `mcp-gateway-audit.jsonl`.
+Each `tools/call` adds one line to `mcp-gateway-audit.jsonl`. An answer that arrives after a timeout or a cancel adds a second line.
 With a config file, the log is written next to it. Without one, it is written to the working directory.
 
 ```json
@@ -120,9 +120,18 @@ cache_ttl_ms = 60000               # no default: without it, results are not cac
 
 - Stdout carries protocol messages only. Gateway logs go to stderr. Server stderr passes through.
 - When the client closes stdin, or the gateway gets SIGINT or SIGTERM, it closes the server's stdin and exits with the server's exit code.
-- A server that does not exit within `shutdown.grace_ms` is killed.
+- A server that does not exit within `shutdown.grace_ms` is killed, together with every process it started. The gateway then exits with code 0. Calls in flight get a JSON-RPC error and an audit record.
 - When the server exits mid-session, every pending request gets a JSON-RPC error, and the gateway exits with the server's code.
 - A JSON-RPC batch from the client is rejected with an "invalid request" error. Otherwise a batch could skip policy.
+
+## What the server receives
+
+The server must read exactly what policy judged. So the gateway is strict with the client and plain with the server.
+
+- The server gets the gateway's own serialization of each client message: one line, one JSON object, no duplicate keys. Key order and spacing can differ from what the client sent. Numbers keep their original digits.
+- A client line that is not one JSON-RPC message is refused with a JSON-RPC error. So is a `tools/call` without a tool name.
+- A member name that differs from a JSON-RPC name only in letter case, like `Method`, is refused. Some JSON libraries would read it as `method`.
+- Server messages reach the client byte for byte, unless the gateway owns the exchange: a `tools/call` answer or a `tools/list` result.
 
 ## Test
 

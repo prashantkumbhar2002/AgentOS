@@ -6,7 +6,7 @@ mod common;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Session, text_of};
+use common::{FAKE_SERVER, Session, text_of};
 use serde_json::{Value, json};
 
 fn outcomes(audit: &[Value]) -> Vec<&str> {
@@ -186,35 +186,94 @@ async fn reports_invalid_config() {
     );
 }
 
-#[tokio::test]
-async fn stops_child_on_sigterm() {
-    let mut gateway = Session::gateway("").await;
-    gateway.request(1, "initialize", json!({})).await;
+/// The pid a process printed on stderr as `<label>=<pid>`.
+fn pid_after<'a>(stderr: &'a str, label: &str) -> &'a str {
+    stderr
+        .split(label)
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no {label} in stderr: {stderr}"))
+}
 
-    let gateway_pid = gateway.pid().to_string();
+fn is_running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn send_sigterm(pid: u32) {
     assert!(
         Command::new("kill")
-            .args(["-TERM", &gateway_pid])
+            .args(["-TERM", &pid.to_string()])
             .status()
             .unwrap()
             .success()
     );
+}
+
+#[tokio::test]
+async fn stops_child_on_sigterm() {
+    // The server ignores a closed stdin, so only the gateway can stop it.
+    // Without the signal handler the gateway would die at once and leave it running.
+    let config = "[shutdown]\ngrace_ms = 200";
+    let mut gateway = Session::gateway_with_command(config, &[FAKE_SERVER, "--linger"]).await;
+    gateway.request(1, "initialize", json!({})).await;
+
+    send_sigterm(gateway.pid());
     let finished = gateway.wait().await;
 
-    let server_pid = finished
-        .stderr
-        .split("pid=")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no server pid in stderr: {}", finished.stderr));
-    let server_alive = Command::new("kill")
-        .args(["-0", server_pid])
-        .output()
-        .unwrap();
+    // A normal exit, not a death by signal.
+    assert_eq!(finished.code, Some(0));
+    let server_pid = pid_after(&finished.stderr, "pid=");
     assert!(
-        !server_alive.status.success(),
+        !is_running(server_pid),
         "server {server_pid} still runs after SIGTERM"
     );
+}
+
+#[tokio::test]
+async fn sigterm_stops_a_server_behind_a_wrapper() {
+    // Many servers are started through a wrapper like `npx` or a shell script.
+    // The real server is then a grandchild of the gateway.
+    let script = "sleep 60 & echo grandchild=$! >&2; wait";
+    let config = "[shutdown]\ngrace_ms = 200";
+    let gateway = Session::gateway_with_command(config, &["sh", "-c", script]).await;
+    // Give the shell time to start its child.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    send_sigterm(gateway.pid());
+    let finished = gateway.wait().await;
+
+    assert_eq!(finished.code, Some(0));
+    let grandchild = pid_after(&finished.stderr, "grandchild=");
+    assert!(
+        !is_running(grandchild),
+        "grandchild {grandchild} still runs after SIGTERM"
+    );
+}
+
+#[tokio::test]
+async fn answers_and_records_calls_in_flight_when_it_kills_the_server() {
+    let config = "[shutdown]\ngrace_ms = 200";
+    let mut gateway = Session::gateway_with_command(config, &[FAKE_SERVER, "--linger"]).await;
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "slow", "arguments": {"ms": 20000}}}))
+        .await;
+    // A round trip proves the gateway has read the call.
+    gateway.request(2, "ping", json!({})).await;
+
+    // The client leaves. The server ignores that and is killed after the grace period.
+    let finished = gateway.finish().await;
+
+    assert_eq!(finished.code, Some(0));
+    assert_eq!(outcomes(&finished.audit), ["child_exited"]);
+    let reply: Value = serde_json::from_str(finished.stdout_rest.trim()).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["error"]["code"], -32000);
 }
 
 #[tokio::test]

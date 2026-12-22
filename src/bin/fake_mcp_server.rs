@@ -60,6 +60,11 @@ async fn main() {
     // Stdin closed. Give queued output a moment to reach stdout, then leave.
     drop(output);
     let _ = tokio::time::timeout(Duration::from_millis(200), writer).await;
+    if std::env::args().any(|argument| argument == "--linger") {
+        // Plays a server that does not exit when its stdin closes. The limit
+        // keeps a failed test from leaving this process behind for long.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
     std::process::exit(0);
 }
 

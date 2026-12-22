@@ -17,6 +17,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -50,9 +52,19 @@ pub async fn run(config: Config, command: Vec<String>) -> anyhow::Result<i32> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        // The server leads a process group of its own. Whatever it starts
+        // joins that group, so the gateway can stop all of it at once.
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("cannot start server command {program}"))?;
+    let server = Server {
+        // A group has the process id of its leader.
+        group: child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(Pid::from_raw),
+    };
     let server_stdin = child.stdin.take().expect("server stdin is piped");
     let server_stdout = child.stdout.take().expect("server stdout is piped");
 
@@ -90,7 +102,9 @@ pub async fn run(config: Config, command: Vec<String>) -> anyhow::Result<i32> {
                 Err(_) => {
                     // The server ignored the closed stdin. The client asked to
                     // stop, so a forced stop still counts as a clean exit.
-                    let _ = child.kill().await;
+                    server.kill(&mut child).await;
+                    // Calls that were in flight still get an answer and an audit record.
+                    io.perform(core.handle(Event::ServerClosed, Instant::now()));
                     break 0;
                 }
             },
@@ -109,7 +123,7 @@ pub async fn run(config: Config, command: Vec<String>) -> anyhow::Result<i32> {
             }
             Event::ServerClosed => {
                 io.perform(core.handle(Event::ServerClosed, Instant::now()));
-                break wait_for_exit(&mut child, grace, deadline.is_some()).await;
+                break wait_for_exit(&server, &mut child, grace, deadline.is_some()).await;
             }
             event => {
                 let client_alive = io.perform(core.handle(event, Instant::now()));
@@ -130,6 +144,30 @@ pub async fn run(config: Config, command: Vec<String>) -> anyhow::Result<i32> {
     drop(audit);
     let _ = audit_task.await;
     Ok(code)
+}
+
+/// What the gateway needs to stop the server by force.
+struct Server {
+    /// The server's process group. `None` if the process was already gone.
+    group: Option<Pid>,
+}
+
+impl Server {
+    /// Kills the server and every process it started.
+    ///
+    /// A server is often started through a wrapper, like `npx` or a shell
+    /// script. Killing only the wrapper would leave the real server running.
+    ///
+    /// Call this only while `child` has not been waited for. Until then the
+    /// group id cannot belong to any other process.
+    async fn kill(&self, child: &mut Child) {
+        if let Some(group) = self.group {
+            // The call fails when the group is already empty. Nothing to do then.
+            let _ = killpg(group, Signal::SIGKILL);
+        }
+        // Covers a server without a group, and collects the exit status.
+        let _ = child.kill().await;
+    }
 }
 
 /// The channels the event loop writes to.
@@ -244,13 +282,18 @@ fn spawn_signal_listener(events: Sender<Event>) -> anyhow::Result<()> {
 ///
 /// A server that closes stdout normally exits at once. One that lingers past
 /// the grace period is killed.
-async fn wait_for_exit(child: &mut Child, grace: Duration, client_left: bool) -> i32 {
+async fn wait_for_exit(
+    server: &Server,
+    child: &mut Child,
+    grace: Duration,
+    client_left: bool,
+) -> i32 {
     match timeout(grace, child.wait()).await {
         // `code()` is `None` when a signal killed the server.
         Ok(Ok(status)) => status.code().unwrap_or(1),
         Ok(Err(_)) => 1,
         Err(_) => {
-            let _ = child.kill().await;
+            server.kill(child).await;
             if client_left { 0 } else { 1 }
         }
     }

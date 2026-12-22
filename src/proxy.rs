@@ -144,6 +144,13 @@ impl Core {
     // ---- Messages from the client ----
 
     fn on_client_message(&mut self, message: Message, now: Instant) -> Vec<Action> {
+        if message.has_disguised_member() {
+            let problem = "a member name differs from a JSON-RPC name only in letter case";
+            return vec![
+                Action::ToClient(rpc_error_reply(None, INVALID_REQUEST, problem)),
+                Action::Warn(format!("refused a client line: {problem}")),
+            ];
+        }
         let names_tool_call =
             message.value.get("method").and_then(Value::as_str) == Some("tools/call");
         match &message.kind {
@@ -872,6 +879,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_member_names_in_another_letter_case() {
+        // Some JSON libraries match member names without regard to case. A
+        // server built on one would read `Method` as the method.
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/call","params":{"name":"delete_file"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"},"PARAMS":{"name":"delete_file"}}"#,
+            // U+017F folds to `s` in such libraries.
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"param\u{17f}\":{}}",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","Name":"delete_file"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","ARGUMENTS":{}}}"#,
+        ] {
+            let actions = core.handle(Event::FromClient(line.to_string()), now);
+            assert!(!sent_to_server(&actions), "forwarded {line}");
+            let replies = to_client_json(&actions);
+            assert_eq!(replies.len(), 1, "for {line}");
+            assert_eq!(replies[0]["error"]["code"], -32600, "for {line}");
+        }
+        // Nothing is left waiting for an answer.
+        assert_eq!(core.handle(Event::ServerClosed, now), []);
+    }
+
+    #[test]
+    fn other_member_names_may_use_any_letter_case() {
+        let mut core = core();
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"Name":"x","ID":1}}}"#;
+        let actions = core.handle(Event::FromClient(line.to_string()), Instant::now());
+        assert!(sent_to_server(&actions));
+    }
+
+    #[test]
     fn client_message_reaches_the_server_as_the_gateway_read_it() {
         let mut core = core();
         // Two `method` keys. The gateway reads the last one. A server that
@@ -938,7 +977,7 @@ mod tests {
     fn rejects_tool_call_without_tool_name() {
         let mut core = core();
         let now = Instant::now();
-        for params in [json!({}), json!({"name": 7}), json!({"Name": "echo"})] {
+        for params in [json!({}), json!({"name": 7}), json!({"tool": "echo"})] {
             let request =
                 json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
             let actions = core.handle(Event::FromClient(request.to_string()), now);

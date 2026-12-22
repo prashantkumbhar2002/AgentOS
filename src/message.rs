@@ -76,6 +76,28 @@ impl Message {
         }
     }
 
+    /// `true` when a member name is a letter-case variant of a name the
+    /// gateway acts on, like `Method` for `method`.
+    ///
+    /// Some JSON libraries match member names without regard to case. A server
+    /// built on one would act on a member that the gateway passed over.
+    pub fn has_disguised_member(&self) -> bool {
+        let disguised = |object: Option<&Value>, names: &[&str]| {
+            object.and_then(Value::as_object).is_some_and(|members| {
+                members.keys().any(|key| {
+                    // Upper case first: it also maps the long s (U+017F) to `s`
+                    // and the Kelvin sign (U+212A) to `k`, as those libraries do.
+                    let folded = key.to_uppercase().to_lowercase();
+                    !names.contains(&key.as_str()) && names.contains(&folded.as_str())
+                })
+            })
+        };
+        disguised(
+            Some(&self.value),
+            &["jsonrpc", "id", "method", "params", "result", "error"],
+        ) || disguised(self.value.get("params"), &["name", "arguments"])
+    }
+
     /// The tool name and arguments of a `tools/call` message.
     ///
     /// Returns `None` for any other method, and when `params.name` is not a string.

@@ -182,7 +182,12 @@ impl Session {
             .unwrap();
         let mut stdout_rest = String::new();
         let _ = self.stdout.read_to_string(&mut stdout_rest).await;
-        let stderr = self.stderr.await.unwrap();
+        // Stderr closes when the last process that holds it is gone. If it
+        // stays open, something the process started is still running.
+        let stderr = timeout(EXIT_LIMIT, self.stderr)
+            .await
+            .expect("stderr stayed open for 10 s after exit: a descendant process still runs")
+            .unwrap();
         let audit = read_audit(&self.dir.path().join(AUDIT_FILE));
         Finished {
             code: status.code(),

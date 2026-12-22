@@ -32,7 +32,7 @@ It gives one place to control and observe what an agent does with its tools.
 
 ## Approaches
 
-1. Transparent JSON-RPC proxy (picked). The gateway reads newline-delimited JSON, inspects each message, and forwards the original line. It understands only the methods it acts on. It works with every MCP protocol version and every server feature.
+1. Transparent JSON-RPC proxy (picked). The gateway reads newline-delimited JSON, inspects each message, and forwards it. It understands only the methods it acts on. It works with every MCP protocol version and every server feature.
 2. Official `rmcp` SDK on both sides. The gateway is a full MCP server and a full MCP client. Every MCP method needs a handler, and each new protocol feature breaks pass-through until the gateway adds it.
 3. Hybrid: SDK types, own transport. This adds a dependency and saves little code.
 
@@ -69,7 +69,7 @@ client stdout <- [inspect] <- [reader] <- child stdout
 
 Each milestone ends with passing tests and a manual check from a real MCP client.
 
-1. Pass-through and audit. Forward all messages unchanged. Record each `tools/call`: time, tool, arguments, outcome, duration. Child stderr passes through. When the client closes stdin, the gateway closes the child and exits with its code.
+1. Pass-through and audit. Forward all messages. Record each `tools/call`: time, tool, arguments, outcome, duration. Child stderr passes through. When the client closes stdin, the gateway closes the child and exits with its code.
 2. Policy. Allow and deny lists by tool name pattern. Argument rules by field and regex. A denied call gets a tool result with `isError: true` and the reason, so the model can adapt. Denied tools are removed from `tools/list` results.
 3. Hardening. Per-tool timeout: the gateway answers with an error and sends `notifications/cancelled` to the server. Retries and result cache apply only to tools that the config marks as safe. Cache key: tool name plus canonical arguments, with a TTL.
 
@@ -96,7 +96,16 @@ Timeouts and retries (milestone 3):
 - A retry follows a timeout or a JSON-RPC error. An `isError` result is a valid answer and never retries.
 - The config sets the attempt limit and the wait between attempts.
 
+Client messages (added after the branch review):
+- The server receives the gateway's own serialization of each client message. So the server reads exactly what policy judged. Numbers keep their original digits.
+- A client line that is not one JSON-RPC message gets a JSON-RPC error and is not forwarded.
+- A `tools/call` without a tool name gets a JSON-RPC error and is not forwarded.
+- A member name that differs from a JSON-RPC name only in letter case, like `Method`, gets a JSON-RPC error.
+- Server messages are different. They reach the client byte for byte, unless the gateway owns the exchange.
+
 Child process:
+- The child runs in its own process group. A forced stop kills the whole group, so a server behind a wrapper command leaves no orphan.
+- On a forced stop, each call in flight gets a JSON-RPC error and an audit record.
 - The gateway never restarts the child.
 - If the child exits mid-session, the gateway answers each pending client request with a JSON-RPC error. Then it exits with the child's code.
 
