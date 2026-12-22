@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::audit::{AuditRecord, Outcome};
+use crate::cache::{Cache, cache_key};
 use crate::config::Config;
 use crate::message::{
-    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, rpc_error_reply,
-    tool_error_reply, with_id,
+    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, result_reply,
+    rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
 
@@ -86,6 +87,9 @@ struct Call {
     retry_request: Option<Value>,
     /// `true` between a failed attempt and the next one. Nothing is in flight then.
     waiting_for_retry: bool,
+    /// Where a successful result goes in the cache, and for how long.
+    /// `None` when the config gives the tool no cache TTL.
+    cache_slot: Option<(String, Duration)>,
 }
 
 /// What to do with the response to a client request that is not a tracked call.
@@ -108,6 +112,7 @@ pub struct Core {
     /// Server-side ids of attempts the gateway has given up on, with the tool
     /// name. A response that still arrives for one of them is dropped.
     abandoned: HashMap<Id, String>,
+    cache: Cache,
 }
 
 impl Core {
@@ -120,6 +125,7 @@ impl Core {
             call_by_server_id: HashMap::new(),
             pending: HashMap::new(),
             abandoned: HashMap::new(),
+            cache: Cache::default(),
         })
     }
 
@@ -202,6 +208,28 @@ impl Core {
             ];
         }
 
+        // Policy has passed. A cached result now answers the call without the server.
+        let cache_slot = self
+            .config
+            .cache_ttl(&tool)
+            .map(|ttl| (cache_key(&tool, &arguments), ttl));
+        if let Some((key, _)) = &cache_slot
+            && let Some(result) = self.cache.get(key, now)
+        {
+            let record = AuditRecord {
+                tool,
+                arguments: self.loggable(arguments),
+                outcome: Outcome::CacheHit,
+                duration_ms: 0,
+                attempts: 0,
+                detail: None,
+            };
+            return vec![
+                Action::ToClient(result_reply(&client_id, &result)),
+                Action::Audit(record),
+            ];
+        }
+
         let number = self.next_call;
         self.next_call += 1;
         let timeout = self.config.timeout_for(&tool);
@@ -219,6 +247,7 @@ impl Core {
             timeout,
             retry_request,
             waiting_for_retry: false,
+            cache_slot,
         };
         self.call_by_server_id
             .insert(call.server_id.clone(), number);
@@ -324,6 +353,13 @@ impl Core {
             .calls
             .remove(&number)
             .expect("every indexed call is stored");
+        // Only a success is worth repeating. An error may be gone on the next call.
+        if outcome == Outcome::Ok
+            && let Some((key, ttl)) = &call.cache_slot
+            && let Some(result) = message.value.get("result")
+        {
+            self.cache.put(key.clone(), result.clone(), *ttl, now);
+        }
         // A retried attempt carried a gateway id. The client gets its own id back.
         let line = if call.server_id == call.client_id {
             message.raw
@@ -1630,6 +1666,145 @@ mod tests {
         let t0 = Instant::now();
         core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
         assert_eq!(core.handle(Event::RetryDue { call: 1 }, t0), []);
+    }
+
+    // ---- Result cache ----
+
+    const CACHE: &str = "[tools.counter]\ncache_ttl_ms = 60000";
+
+    /// Runs one `counter` call through the core and returns the actions of the request.
+    /// The server answers with `text` when the request reaches it.
+    fn counter_call(
+        core: &mut Core,
+        id: i64,
+        arguments: Value,
+        text: &str,
+        now: Instant,
+    ) -> Vec<Action> {
+        let actions = core.handle(Event::FromClient(call_line(id, "counter", arguments)), now);
+        if sent_to_server(&actions) {
+            core.handle(Event::FromServer(text_result_line(id, text)), now);
+        }
+        actions
+    }
+
+    #[test]
+    fn second_identical_call_is_served_from_cache() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        let first = counter_call(&mut core, 1, json!({"a": 1, "b": 2}), "1", t0);
+        assert!(sent_to_server(&first));
+
+        // Same arguments in another order, and a new request id.
+        let second = counter_call(&mut core, 2, json!({"b": 2, "a": 1}), "2", t0 + ms(500));
+        assert!(!sent_to_server(&second));
+        assert_eq!(
+            to_client_json(&second),
+            [json!({"jsonrpc": "2.0", "id": 2,
+                "result": {"content": [{"type": "text", "text": "1"}]}})]
+        );
+        assert_eq!(
+            audits(&second),
+            [&AuditRecord {
+                tool: "counter".into(),
+                arguments: Some(json!({"a": 1, "b": 2})),
+                outcome: Outcome::CacheHit,
+                duration_ms: 0,
+                attempts: 0,
+                detail: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn cache_hit_leaves_nothing_pending() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        counter_call(&mut core, 1, json!({}), "1", t0);
+        counter_call(&mut core, 2, json!({}), "2", t0);
+        assert_eq!(core.handle(Event::ServerClosed, t0), []);
+    }
+
+    #[test]
+    fn different_arguments_miss_the_cache() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        counter_call(&mut core, 1, json!({"x": 1}), "1", t0);
+        let second = counter_call(&mut core, 2, json!({"x": 2}), "2", t0);
+        assert!(sent_to_server(&second));
+    }
+
+    #[test]
+    fn error_results_are_not_cached() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+
+        core.handle(Event::FromClient(call_line(1, "counter", json!({}))), t0);
+        let tool_error = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[],"isError":true}}"#;
+        core.handle(Event::FromServer(tool_error.to_string()), t0);
+        let after_tool_error =
+            core.handle(Event::FromClient(call_line(2, "counter", json!({}))), t0);
+        assert!(sent_to_server(&after_tool_error));
+
+        core.handle(Event::FromServer(error_line(json!(2), "boom")), t0);
+        let after_rpc_error =
+            core.handle(Event::FromClient(call_line(3, "counter", json!({}))), t0);
+        assert!(sent_to_server(&after_rpc_error));
+    }
+
+    #[test]
+    fn expired_entry_goes_to_server() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        counter_call(&mut core, 1, json!({}), "1", t0);
+        let just_before = counter_call(&mut core, 2, json!({}), "2", t0 + ms(59_999));
+        assert!(!sent_to_server(&just_before));
+        let at_ttl = counter_call(&mut core, 3, json!({}), "3", t0 + ms(60_000));
+        assert!(sent_to_server(&at_ttl));
+    }
+
+    #[test]
+    fn tool_without_ttl_is_never_cached() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(1, "echo", json!({}))), t0);
+        core.handle(Event::FromServer(text_result_line(1, "a")), t0);
+        let second = core.handle(Event::FromClient(call_line(2, "echo", json!({}))), t0);
+        assert!(sent_to_server(&second));
+    }
+
+    #[test]
+    fn policy_runs_before_the_cache() {
+        let config = format!(
+            "{CACHE}\n[[policy.argument_rules]]\ntool = \"counter\"\npath = \"x\"\npattern = \"^1$\""
+        );
+        let mut core = core_with(&config);
+        let t0 = Instant::now();
+        let denied = counter_call(&mut core, 1, json!({"x": 1}), "1", t0);
+        assert_eq!(audits(&denied)[0].outcome, Outcome::Denied);
+        let denied_again = counter_call(&mut core, 2, json!({"x": 1}), "2", t0);
+        assert_eq!(audits(&denied_again)[0].outcome, Outcome::Denied);
+    }
+
+    #[test]
+    fn retried_success_is_cached() {
+        let config = "[tools.flaky]\nretry = true\ncache_ttl_ms = 60000";
+        let mut core = core_with(config);
+        let t0 = Instant::now();
+        core.handle(Event::FromClient(call_line(6, "flaky", json!({}))), t0);
+        core.handle(Event::FromServer(error_line(json!(6), "flaky")), t0);
+        core.handle(Event::RetryDue { call: 1 }, t0);
+        let response = json!({"jsonrpc": "2.0", "id": "gw-1-2",
+            "result": {"content": [{"type": "text", "text": "recovered"}]}});
+        core.handle(Event::FromServer(response.to_string()), t0);
+
+        let second = core.handle(Event::FromClient(call_line(7, "flaky", json!({}))), t0);
+        assert!(!sent_to_server(&second));
+        assert_eq!(to_client_json(&second)[0]["id"], 7);
+        assert_eq!(
+            to_client_json(&second)[0]["result"]["content"][0]["text"],
+            "recovered"
+        );
     }
 
     #[test]

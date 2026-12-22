@@ -4,6 +4,7 @@
 #![deny(clippy::print_stdout)]
 
 pub mod audit;
+pub mod cache;
 pub mod config;
 pub mod framing;
 pub mod message;

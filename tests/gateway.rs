@@ -459,3 +459,29 @@ async fn does_not_retry_unmarked_tool() {
     let finished = gateway.finish().await;
     assert_eq!(finished.audit[0]["attempts"], 1);
 }
+
+// ---- Milestone 3: result cache ----
+
+#[tokio::test]
+async fn serves_repeat_call_from_cache() {
+    let mut gateway = Session::gateway("[tools.counter]\ncache_ttl_ms = 60000").await;
+    // The server counts its calls, so a repeated "1" proves it was not asked again.
+    assert_eq!(text_of(&gateway.call(1, "counter", json!({})).await), "1");
+    let cached = gateway.call(2, "counter", json!({})).await;
+    assert_eq!(cached["id"], 2);
+    assert_eq!(text_of(&cached), "1");
+    assert_eq!(
+        text_of(&gateway.call(3, "counter", json!({"x": 1})).await),
+        "2"
+    );
+
+    let finished = gateway.finish().await;
+    assert_eq!(outcomes(&finished.audit), ["ok", "cache_hit", "ok"]);
+}
+
+#[tokio::test]
+async fn does_not_cache_without_a_ttl() {
+    let mut gateway = Session::gateway("").await;
+    assert_eq!(text_of(&gateway.call(1, "counter", json!({})).await), "1");
+    assert_eq!(text_of(&gateway.call(2, "counter", json!({})).await), "2");
+}
