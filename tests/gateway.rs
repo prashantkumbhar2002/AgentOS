@@ -322,3 +322,101 @@ async fn reports_invalid_policy_pattern() {
         finished.stderr
     );
 }
+
+// ---- Milestone 3: timeouts ----
+
+const SLOW_TIMEOUT: &str = "[tools.slow]\ntimeout_ms = 100";
+
+#[tokio::test]
+async fn times_out_slow_tool() {
+    let mut gateway = Session::gateway(SLOW_TIMEOUT).await;
+    let started = Instant::now();
+    let reply = gateway.call(1, "slow", json!({"ms": 2000})).await;
+    // The tool sleeps for 2 s. An answer well before that came from the gateway.
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(text_of(&reply), "Tool \"slow\" timed out after 100 ms");
+
+    // The gateway still works after a timeout.
+    assert_eq!(
+        text_of(&gateway.call(2, "echo", json!({"text": "hi"})).await),
+        "hi"
+    );
+
+    let finished = gateway.finish().await;
+    assert!(
+        finished.stderr.contains("cancelled 1"),
+        "stderr: {}",
+        finished.stderr
+    );
+    assert_eq!(outcomes(&finished.audit), ["timeout", "ok"]);
+}
+
+#[tokio::test]
+async fn fast_call_beats_its_timeout() {
+    let mut gateway = Session::gateway(SLOW_TIMEOUT).await;
+    let reply = gateway.call(1, "slow", json!({"ms": 10})).await;
+    assert_eq!(text_of(&reply), "done");
+    // Wait past the timeout: the timer of the finished call must do nothing.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await;
+    assert_eq!(gateway.recv().await["id"], 2);
+    assert_eq!(outcomes(&gateway.finish().await.audit), ["ok"]);
+}
+
+#[tokio::test]
+async fn drops_late_response_after_timeout() {
+    let mut gateway = Session::gateway(SLOW_TIMEOUT).await;
+    let reply = gateway.call(1, "slow", json!({"ms": 300})).await;
+    assert_eq!(reply["result"]["isError"], true);
+
+    // The server still answers call 1 after the timeout. Wait until the
+    // gateway has seen that answer and recorded it.
+    let audit = gateway.audit_records(2).await;
+    assert_eq!(outcomes(&audit), ["timeout", "late_response"]);
+
+    // The late answer was not forwarded: the next line is the ping reply.
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await;
+    assert_eq!(gateway.recv().await["id"], 2);
+}
+
+#[tokio::test]
+async fn forwards_client_cancel_and_sends_no_reply() {
+    let mut gateway = Session::gateway(SLOW_TIMEOUT).await;
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "slow", "arguments": {"ms": 300}}}))
+        .await;
+    gateway
+        .send(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": "user stopped"}}),
+        )
+        .await;
+
+    // Wait until the server's answer to the cancelled call has come and gone.
+    // By then the 100 ms timeout has passed as well.
+    let audit = gateway.audit_records(2).await;
+    assert_eq!(outcomes(&audit), ["cancelled", "late_response"]);
+
+    // Neither a timeout reply nor the late answer reached the client.
+    gateway
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await;
+    assert_eq!(gateway.recv().await["id"], 2);
+
+    let finished = gateway.finish().await;
+    assert!(
+        finished.stderr.contains("cancelled 1"),
+        "stderr: {}",
+        finished.stderr
+    );
+}

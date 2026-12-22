@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::audit::{AuditRecord, Outcome};
 use crate::config::Config;
 use crate::message::{
-    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, rpc_error_reply, tool_error_reply,
+    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, rpc_error_reply,
+    tool_error_reply,
 };
 use crate::policy::{Decision, Policy};
 
@@ -60,9 +61,15 @@ pub enum Action {
 struct Call {
     /// The id the client used. The reply to the client must carry it.
     client_id: Id,
+    /// The id the request carried to the server.
+    server_id: Id,
     tool: String,
     arguments: Value,
     started: Instant,
+    /// Which attempt is in flight. The first one is 1.
+    attempt: u32,
+    /// How long each attempt may take. `None` means no limit.
+    timeout: Option<Duration>,
 }
 
 /// What to do with the response to a client request that is not a tracked call.
@@ -73,7 +80,7 @@ enum Pending {
 }
 
 pub struct Core {
-    log_arguments: bool,
+    config: Config,
     policy: Policy,
     /// The number the next tracked call gets. Starts at 1.
     next_call: u64,
@@ -82,17 +89,21 @@ pub struct Core {
     call_by_server_id: HashMap<Id, u64>,
     /// The other client requests that wait for a response.
     pending: HashMap<Id, Pending>,
+    /// Server-side ids of calls the gateway has given up on, with the tool name.
+    /// A response that still arrives for one of them is dropped.
+    abandoned: HashMap<Id, String>,
 }
 
 impl Core {
     pub fn new(config: &Config) -> anyhow::Result<Core> {
         Ok(Core {
-            log_arguments: config.audit.log_arguments,
+            config: config.clone(),
             policy: Policy::from_config(&config.policy)?,
             next_call: 1,
             calls: HashMap::new(),
             call_by_server_id: HashMap::new(),
             pending: HashMap::new(),
+            abandoned: HashMap::new(),
         })
     }
 
@@ -102,10 +113,8 @@ impl Core {
             Event::FromClient(line) => self.on_client_message(Message::parse(line), now),
             Event::FromServer(line) => self.on_server_message(Message::parse(line), now),
             Event::ServerClosed => self.server_closed(now),
-            Event::ClientClosed
-            | Event::Shutdown
-            | Event::Timeout { .. }
-            | Event::RetryDue { .. } => Vec::new(),
+            Event::Timeout { call, attempt } => self.on_timeout(call, attempt, now),
+            Event::ClientClosed | Event::Shutdown | Event::RetryDue { .. } => Vec::new(),
         }
     }
 
@@ -137,6 +146,9 @@ impl Core {
                         vec![Action::ToServer(message.raw)]
                     }
                 }
+            }
+            Kind::Notification { method } if method == "notifications/cancelled" => {
+                self.on_client_cancel(message, now)
             }
             _ if message.value.get("method").and_then(Value::as_str) == Some("tools/call") => {
                 self.drop_call_without_id(&message)
@@ -173,17 +185,83 @@ impl Core {
 
         let number = self.next_call;
         self.next_call += 1;
-        self.call_by_server_id.insert(client_id.clone(), number);
-        self.calls.insert(
-            number,
-            Call {
-                client_id,
-                tool,
-                arguments,
-                started: now,
-            },
-        );
-        vec![Action::ToServer(raw)]
+        let timeout = self.config.timeout_for(&tool);
+        // The first attempt goes out as the client wrote it, with the client's id.
+        let call = Call {
+            server_id: client_id.clone(),
+            client_id,
+            tool,
+            arguments,
+            started: now,
+            attempt: 1,
+            timeout,
+        };
+        self.call_by_server_id
+            .insert(call.server_id.clone(), number);
+        self.calls.insert(number, call);
+
+        let mut actions = vec![Action::ToServer(raw)];
+        if let Some(after) = timeout {
+            actions.push(Action::StartTimer {
+                call: number,
+                attempt: 1,
+                after,
+            });
+        }
+        actions
+    }
+
+    /// The timer of one attempt ran out. If that attempt is still in flight,
+    /// the gateway gives up on it and answers the client itself.
+    fn on_timeout(&mut self, number: u64, attempt: u32, now: Instant) -> Vec<Action> {
+        // The call may have finished, or moved on to another attempt.
+        if self
+            .calls
+            .get(&number)
+            .is_none_or(|call| call.attempt != attempt)
+        {
+            return Vec::new();
+        }
+        let call = self.abandon(number);
+        let limit_ms = call.timeout.unwrap_or_default().as_millis();
+        let text = format!("Tool \"{}\" timed out after {limit_ms} ms", call.tool);
+        vec![
+            // Tell the server to stop. It may answer anyway; `abandoned` covers that.
+            Action::ToServer(cancelled_notification(&call.server_id, "gateway timeout")),
+            Action::ToClient(tool_error_reply(&call.client_id, &text)),
+            Action::Audit(self.record(&call, Outcome::Timeout, call.attempt, None, now)),
+        ]
+    }
+
+    /// The client cancels one of its requests. For a tracked call, the gateway
+    /// stops its own work on it: no timeout reply, and a late answer is dropped.
+    fn on_client_cancel(&mut self, message: Message, now: Instant) -> Vec<Action> {
+        let cancelled_id = Id::from_value(&message.value["params"]["requestId"]);
+        let number = self
+            .calls
+            .iter()
+            .find(|(_, call)| Some(&call.client_id) == cancelled_id.as_ref())
+            .map(|(number, _)| *number);
+        let Some(number) = number else {
+            return vec![Action::ToServer(message.raw)];
+        };
+        let call = self.abandon(number);
+        vec![
+            Action::ToServer(message.raw),
+            Action::Audit(self.record(&call, Outcome::Cancelled, call.attempt, None, now)),
+        ]
+    }
+
+    /// Stops tracking a call whose answer the gateway no longer wants.
+    fn abandon(&mut self, number: u64) -> Call {
+        let call = self
+            .calls
+            .remove(&number)
+            .expect("the caller checked that the call exists");
+        self.call_by_server_id.remove(&call.server_id);
+        self.abandoned
+            .insert(call.server_id.clone(), call.tool.clone());
+        call
     }
 
     /// A `tools/call` with no usable id cannot be answered, so it cannot be
@@ -206,6 +284,17 @@ impl Core {
         let Kind::Response { id } = &message.kind else {
             return vec![Action::ToClient(message.raw)];
         };
+        if let Some(tool) = self.abandoned.remove(id) {
+            let record = AuditRecord {
+                tool,
+                arguments: None,
+                outcome: Outcome::LateResponse,
+                duration_ms: 0,
+                attempts: 0,
+                detail: None,
+            };
+            return vec![Action::Audit(record)];
+        }
         let Some(number) = self.call_by_server_id.remove(id) else {
             return match self.pending.remove(id) {
                 Some(Pending::FilterToolList) => {
@@ -296,7 +385,7 @@ impl Core {
 
     /// The arguments as they may appear in the audit log.
     fn loggable(&self, arguments: Value) -> Option<Value> {
-        self.log_arguments.then_some(arguments)
+        self.config.audit.log_arguments.then_some(arguments)
     }
 }
 
@@ -759,6 +848,300 @@ mod tests {
         )
         .unwrap();
         assert!(Core::new(&config).is_err());
+    }
+
+    // ---- Timeouts and client cancel ----
+
+    const SLOW_TIMEOUT: &str = "[tools.slow]\ntimeout_ms = 50";
+
+    fn cancel_line(request_id: i64) -> String {
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": request_id, "reason": "user stopped"}})
+        .to_string()
+    }
+
+    /// A core with one `slow` call, id 5, in flight since `t0`.
+    fn core_with_slow_call(t0: Instant) -> Core {
+        let mut core = core_with(SLOW_TIMEOUT);
+        core.handle(
+            Event::FromClient(call_line(5, "slow", json!({"ms": 2000}))),
+            t0,
+        );
+        core
+    }
+
+    #[test]
+    fn starts_timer_for_tool_with_timeout() {
+        let mut core = core_with(SLOW_TIMEOUT);
+        let request = call_line(5, "slow", json!({}));
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), Instant::now()),
+            [
+                Action::ToServer(request),
+                Action::StartTimer {
+                    call: 1,
+                    attempt: 1,
+                    after: ms(50)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn no_timer_without_timeout() {
+        let mut core = core_with(SLOW_TIMEOUT);
+        let request = call_line(5, "echo", json!({}));
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), Instant::now()),
+            [Action::ToServer(request)]
+        );
+    }
+
+    #[test]
+    fn default_timeout_applies() {
+        let mut core = core_with("[timeouts]\ndefault_ms = 1000");
+        let request = call_line(5, "echo", json!({}));
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), Instant::now()),
+            [
+                Action::ToServer(request),
+                Action::StartTimer {
+                    call: 1,
+                    attempt: 1,
+                    after: ms(1000)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn call_numbers_count_up() {
+        let mut core = core_with("[timeouts]\ndefault_ms = 1000");
+        let now = Instant::now();
+        core.handle(Event::FromClient(call_line(5, "echo", json!({}))), now);
+        let actions = core.handle(Event::FromClient(call_line(6, "echo", json!({}))), now);
+        assert_eq!(
+            actions[1],
+            Action::StartTimer {
+                call: 2,
+                attempt: 1,
+                after: ms(1000)
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_cancels_replies_and_audits() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        let actions = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+
+        assert_eq!(actions.len(), 3);
+        let Action::ToServer(cancel) = &actions[0] else {
+            panic!("expected a cancel first")
+        };
+        let cancel: Value = serde_json::from_str(cancel).unwrap();
+        assert_eq!(cancel["method"], "notifications/cancelled");
+        assert_eq!(cancel["params"]["requestId"], 5);
+        assert_eq!(cancel["params"]["reason"], "gateway timeout");
+
+        let replies = to_client_json(&actions);
+        assert_eq!(replies[0]["id"], 5);
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert_eq!(
+            replies[0]["result"]["content"][0]["text"],
+            "Tool \"slow\" timed out after 50 ms"
+        );
+
+        assert_eq!(
+            audits(&actions),
+            [&AuditRecord {
+                tool: "slow".into(),
+                arguments: Some(json!({"ms": 2000})),
+                outcome: Outcome::Timeout,
+                duration_ms: 50,
+                attempts: 1,
+                detail: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn late_response_is_dropped_and_audited() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+
+        let actions = core.handle(Event::FromServer(text_result_line(5, "done")), t0 + ms(90));
+        assert_eq!(
+            actions,
+            [Action::Audit(AuditRecord {
+                tool: "slow".into(),
+                arguments: None,
+                outcome: Outcome::LateResponse,
+                duration_ms: 0,
+                attempts: 0,
+                detail: None,
+            })]
+        );
+        // The id is forgotten after one late response.
+        let again = text_result_line(5, "done");
+        assert_eq!(
+            core.handle(Event::FromServer(again.clone()), t0 + ms(95)),
+            [Action::ToClient(again)]
+        );
+    }
+
+    #[test]
+    fn timer_for_finished_call_is_ignored() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        core.handle(Event::FromServer(text_result_line(5, "done")), t0 + ms(10));
+        assert_eq!(
+            core.handle(
+                Event::Timeout {
+                    call: 1,
+                    attempt: 1
+                },
+                t0 + ms(50)
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn timer_for_another_attempt_is_ignored() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        assert_eq!(
+            core.handle(
+                Event::Timeout {
+                    call: 1,
+                    attempt: 2
+                },
+                t0 + ms(50)
+            ),
+            []
+        );
+        // The call is still in flight.
+        let response = text_result_line(5, "done");
+        assert_eq!(
+            core.handle(Event::FromServer(response.clone()), t0 + ms(60))[0],
+            Action::ToClient(response)
+        );
+    }
+
+    #[test]
+    fn timed_out_call_is_not_pending_when_server_closes() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        assert_eq!(core.handle(Event::ServerClosed, t0 + ms(60)), []);
+    }
+
+    #[test]
+    fn progress_does_not_reset_timer() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        let progress = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":5}}"#;
+        assert_eq!(
+            core.handle(Event::FromServer(progress.to_string()), t0 + ms(40)),
+            [Action::ToClient(progress.to_string())]
+        );
+        let actions = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        assert_eq!(audits(&actions)[0].outcome, Outcome::Timeout);
+    }
+
+    #[test]
+    fn client_cancel_stops_tracking() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        let cancel = cancel_line(5);
+
+        let actions = core.handle(Event::FromClient(cancel.clone()), t0 + ms(20));
+        assert_eq!(
+            actions,
+            [
+                Action::ToServer(cancel),
+                Action::Audit(AuditRecord {
+                    tool: "slow".into(),
+                    arguments: Some(json!({"ms": 2000})),
+                    outcome: Outcome::Cancelled,
+                    duration_ms: 20,
+                    attempts: 1,
+                    detail: None,
+                }),
+            ]
+        );
+        // No timeout reply for a cancelled call.
+        assert_eq!(
+            core.handle(
+                Event::Timeout {
+                    call: 1,
+                    attempt: 1
+                },
+                t0 + ms(50)
+            ),
+            []
+        );
+        // A response that still arrives is not forwarded.
+        let late = core.handle(Event::FromServer(text_result_line(5, "done")), t0 + ms(60));
+        assert!(to_client_json(&late).is_empty());
+        assert_eq!(audits(&late)[0].outcome, Outcome::LateResponse);
+    }
+
+    #[test]
+    fn cancel_for_unknown_request_is_forwarded() {
+        let mut core = core_with(SLOW_TIMEOUT);
+        let cancel = cancel_line(99);
+        assert_eq!(
+            core.handle(Event::FromClient(cancel.clone()), Instant::now()),
+            [Action::ToServer(cancel)]
+        );
+    }
+
+    #[test]
+    fn cancel_from_server_is_forwarded() {
+        let t0 = Instant::now();
+        let mut core = core_with_slow_call(t0);
+        // The server cancels one of its own requests. Client call 5 is untouched.
+        let cancel = cancel_line(5);
+        assert_eq!(
+            core.handle(Event::FromServer(cancel.clone()), t0),
+            [Action::ToClient(cancel)]
+        );
+        let actions = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        assert_eq!(audits(&actions)[0].outcome, Outcome::Timeout);
     }
 
     #[test]

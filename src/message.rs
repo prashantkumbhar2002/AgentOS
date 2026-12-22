@@ -23,7 +23,7 @@ pub enum Id {
 
 impl Id {
     /// Reads an id from a JSON value. Returns `None` for null, booleans, and containers.
-    fn from_value(value: &Value) -> Option<Id> {
+    pub fn from_value(value: &Value) -> Option<Id> {
         match value {
             Value::Number(number) => Some(Id::Num(number.clone())),
             Value::String(text) => Some(Id::Str(text.clone())),

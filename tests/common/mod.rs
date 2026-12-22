@@ -147,6 +147,27 @@ impl Session {
         .await
     }
 
+    /// The audit records written so far, once there are at least `count` of them.
+    /// Panics when they do not appear in time.
+    ///
+    /// Tests use this instead of a fixed sleep to wait for something the
+    /// gateway does without telling the client, like dropping a late answer.
+    pub async fn audit_records(&self, count: usize) -> Vec<Value> {
+        let path = self.dir.path().join(AUDIT_FILE);
+        let deadline = tokio::time::Instant::now() + RECV_LIMIT;
+        loop {
+            let records = read_audit(&path);
+            if records.len() >= count {
+                return records;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {count} audit records within 5 s, found {records:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Closes stdin, then waits for the process to exit.
     pub async fn finish(mut self) -> Finished {
         self.stdin = None;
@@ -162,11 +183,7 @@ impl Session {
         let mut stdout_rest = String::new();
         let _ = self.stdout.read_to_string(&mut stdout_rest).await;
         let stderr = self.stderr.await.unwrap();
-        let audit = std::fs::read_to_string(self.dir.path().join(AUDIT_FILE))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("audit line is JSON"))
-            .collect();
+        let audit = read_audit(&self.dir.path().join(AUDIT_FILE));
         Finished {
             code: status.code(),
             stdout_rest,
@@ -174,6 +191,15 @@ impl Session {
             audit,
         }
     }
+}
+
+/// The records in an audit file. A missing file has none.
+fn read_audit(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("audit line is JSON"))
+        .collect()
 }
 
 /// The text of the first content block of a tool result.
