@@ -3,5 +3,7 @@
 //! Stdout carries protocol messages only. Every log line goes to stderr.
 #![deny(clippy::print_stdout)]
 
+pub mod audit;
+pub mod config;
 pub mod framing;
 pub mod message;
