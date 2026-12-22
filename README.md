@@ -47,6 +47,35 @@ path = "mcp-gateway-audit.jsonl"   # relative to the config file
 log_arguments = true               # false leaves tool arguments out of the log
 ```
 
+## Policy
+
+Policy decides which tool calls reach the server.
+
+```toml
+[policy]
+default = "allow"             # what happens to a tool that nothing below matches
+allow = ["read_*"]            # passes when default = "deny"
+deny = ["delete_*"]           # always blocked
+
+[[policy.argument_rules]]     # blocks a call when an argument matches a regex
+tool = "write_file"           # tool name pattern
+path = "path"                 # dot path into the arguments, like "options.target"
+pattern = "^/etc/"
+```
+
+The checks run in this order. The first one that decides wins.
+
+1. Deny list. A match blocks the call.
+2. Argument rules. A regex match blocks the call.
+3. Allow list. A match lets the call pass.
+4. The default.
+
+In tool name patterns, `*` matches any run of characters. No other character is special.
+An argument that is not a string is matched on its JSON text.
+
+A blocked call never reaches the server. The client gets a tool result with `isError: true` and the reason, so the model can adapt.
+Tools that the deny list or the default blocks are also removed from `tools/list` results.
+
 ## Behaviour
 
 - Stdout carries protocol messages only. Gateway logs go to stderr. Server stderr passes through.

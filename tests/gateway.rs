@@ -224,3 +224,101 @@ async fn forwards_five_megabyte_line_intact() {
     let reply = gateway.call(1, "echo", json!({"text": big})).await;
     assert_eq!(text_of(&reply).len(), 5_000_000);
 }
+
+// ---- Milestone 2: policy ----
+
+fn tool_names(list_response: &Value) -> Vec<&str> {
+    list_response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn denies_tool_by_name() {
+    let mut gateway = Session::gateway("[policy]\ndeny = [\"crash\"]").await;
+    let denied = gateway.call(1, "crash", json!({})).await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(
+        text_of(&denied),
+        "Blocked by gateway policy: tool \"crash\" is on the deny list"
+    );
+    // The call never reached the server, so the server is still alive.
+    let echo = gateway.call(2, "echo", json!({"text": "still here"})).await;
+    assert_eq!(text_of(&echo), "still here");
+
+    let finished = gateway.finish().await;
+    assert_eq!(outcomes(&finished.audit), ["denied", "ok"]);
+    assert_eq!(
+        finished.audit[0]["detail"],
+        "tool \"crash\" is on the deny list"
+    );
+}
+
+#[tokio::test]
+async fn hides_denied_tool_in_list() {
+    let mut gateway = Session::gateway("[policy]\ndeny = [\"crash\"]").await;
+    let list = gateway.request(1, "tools/list", json!({})).await;
+    let names = tool_names(&list);
+    assert!(!names.contains(&"crash"), "names: {names:?}");
+    assert!(names.contains(&"echo"), "names: {names:?}");
+    assert_eq!(names.len(), 8);
+}
+
+#[tokio::test]
+async fn default_deny_shows_and_runs_only_allowed_tools() {
+    let config = "[policy]\ndefault = \"deny\"\nallow = [\"echo\"]";
+    let mut gateway = Session::gateway(config).await;
+    let list = gateway.request(1, "tools/list", json!({})).await;
+    assert_eq!(tool_names(&list), ["echo"]);
+    let denied = gateway.call(2, "counter", json!({})).await;
+    assert_eq!(
+        text_of(&denied),
+        "Blocked by gateway policy: tool \"counter\" is not allowed by default"
+    );
+    assert_eq!(
+        text_of(&gateway.call(3, "echo", json!({"text": "ok"})).await),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn denies_by_argument_rule() {
+    let config = r#"
+        [[policy.argument_rules]]
+        tool = "echo"
+        path = "text"
+        pattern = "^secret"
+    "#;
+    let mut gateway = Session::gateway(config).await;
+    let denied = gateway
+        .call(1, "echo", json!({"text": "secret plan"}))
+        .await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert_eq!(
+        text_of(&denied),
+        "Blocked by gateway policy: argument \"text\" of tool \"echo\" matches a blocked pattern"
+    );
+    let allowed = gateway.call(2, "echo", json!({"text": "hello"})).await;
+    assert_eq!(text_of(&allowed), "hello");
+}
+
+#[tokio::test]
+async fn reports_invalid_policy_pattern() {
+    let config = "[[policy.argument_rules]]\ntool = \"x\"\npath = \"p\"\npattern = \"(\"";
+    let finished = Session::gateway(config).await.wait().await;
+    assert_eq!(finished.code, Some(1));
+    assert_eq!(finished.stdout_rest, "");
+    assert!(
+        finished.stderr.contains("pattern"),
+        "stderr: {}",
+        finished.stderr
+    );
+    assert!(
+        !finished.stderr.contains("fake-mcp-server started"),
+        "stderr: {}",
+        finished.stderr
+    );
+}

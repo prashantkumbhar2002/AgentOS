@@ -4,14 +4,17 @@
 //! It never reads, writes, or sleeps. The `runtime` module does that.
 //! This split keeps every rule testable with plain function calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::audit::{AuditRecord, Outcome};
 use crate::config::Config;
-use crate::message::{INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, rpc_error_reply};
+use crate::message::{
+    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, rpc_error_reply, tool_error_reply,
+};
+use crate::policy::{Decision, Policy};
 
 /// Something that happened outside the core.
 #[derive(Debug)]
@@ -62,25 +65,34 @@ struct Call {
     started: Instant,
 }
 
+/// What to do with the response to a client request that is not a tracked call.
+enum Pending {
+    Forward,
+    /// A `tools/list` result. Tools that policy blocks by name are removed from it.
+    FilterToolList,
+}
+
 pub struct Core {
     log_arguments: bool,
+    policy: Policy,
     /// The number the next tracked call gets. Starts at 1.
     next_call: u64,
     calls: HashMap<u64, Call>,
     /// Finds a call by the id its request carried to the server.
     call_by_server_id: HashMap<Id, u64>,
-    /// Ids of the other client requests that wait for a response.
-    pending: HashSet<Id>,
+    /// The other client requests that wait for a response.
+    pending: HashMap<Id, Pending>,
 }
 
 impl Core {
     pub fn new(config: &Config) -> anyhow::Result<Core> {
         Ok(Core {
             log_arguments: config.audit.log_arguments,
+            policy: Policy::from_config(&config.policy)?,
             next_call: 1,
             calls: HashMap::new(),
             call_by_server_id: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
         })
     }
 
@@ -116,7 +128,12 @@ impl Core {
                         self.start_call(id, tool, arguments, message.raw, now)
                     }
                     _ => {
-                        self.pending.insert(id);
+                        let pending = if method == "tools/list" {
+                            Pending::FilterToolList
+                        } else {
+                            Pending::Forward
+                        };
+                        self.pending.insert(id, pending);
                         vec![Action::ToServer(message.raw)]
                     }
                 }
@@ -136,6 +153,24 @@ impl Core {
         raw: String,
         now: Instant,
     ) -> Vec<Action> {
+        if let Decision::Deny(reason) = self.policy.check_call(&tool, &arguments) {
+            // The reply is a tool result, not a protocol error, so the model
+            // reads the reason and can choose another way.
+            let text = format!("Blocked by gateway policy: {reason}");
+            let record = AuditRecord {
+                tool,
+                arguments: self.loggable(arguments),
+                outcome: Outcome::Denied,
+                duration_ms: 0,
+                attempts: 0,
+                detail: Some(reason),
+            };
+            return vec![
+                Action::ToClient(tool_error_reply(&client_id, &text)),
+                Action::Audit(record),
+            ];
+        }
+
         let number = self.next_call;
         self.next_call += 1;
         self.call_by_server_id.insert(client_id.clone(), number);
@@ -172,8 +207,12 @@ impl Core {
             return vec![Action::ToClient(message.raw)];
         };
         let Some(number) = self.call_by_server_id.remove(id) else {
-            self.pending.remove(id);
-            return vec![Action::ToClient(message.raw)];
+            return match self.pending.remove(id) {
+                Some(Pending::FilterToolList) => {
+                    vec![Action::ToClient(self.filter_tool_list(message))]
+                }
+                _ => vec![Action::ToClient(message.raw)],
+            };
         };
         let call = self
             .calls
@@ -182,6 +221,33 @@ impl Core {
         let (outcome, detail) = outcome_of(&message.value);
         let record = self.record(&call, outcome, 1, detail, now);
         vec![Action::ToClient(message.raw), Action::Audit(record)]
+    }
+
+    /// Removes the tools that policy blocks by name from a `tools/list` response.
+    /// Returns the original line when nothing has to go.
+    fn filter_tool_list(&self, message: Message) -> String {
+        let Some(tools) = message
+            .value
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+        else {
+            return message.raw;
+        };
+        let visible: Vec<Value> = tools
+            .iter()
+            .filter(|tool| match tool.get("name").and_then(Value::as_str) {
+                Some(name) => self.policy.tool_visible(name),
+                // An entry without a name is not the gateway's to judge.
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if visible.len() == tools.len() {
+            return message.raw;
+        }
+        let mut value = message.value;
+        value["result"]["tools"] = Value::Array(visible);
+        value.to_string()
     }
 
     /// The server is gone. Every request that still waits gets an error,
@@ -194,7 +260,7 @@ impl Core {
                 "MCP server exited before it answered",
             ))
         };
-        let mut actions: Vec<Action> = self.pending.drain().map(|id| exited(&id)).collect();
+        let mut actions: Vec<Action> = self.pending.drain().map(|(id, _)| exited(&id)).collect();
         self.call_by_server_id.clear();
         let calls: Vec<Call> = self.calls.drain().map(|(_, call)| call).collect();
         for call in calls {
@@ -549,6 +615,150 @@ mod tests {
             t0,
         );
         assert_eq!(core.handle(Event::ServerClosed, t0), []);
+    }
+
+    // ---- Policy ----
+
+    const DENY_DELETE: &str = "[policy]\ndeny = [\"delete_*\"]";
+
+    fn tools_list_response(id: i64, names: &[&str]) -> String {
+        let tools: Vec<Value> = names
+            .iter()
+            .map(|name| json!({"name": name, "inputSchema": {"type": "object"}}))
+            .collect();
+        json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools, "nextCursor": "abc"}})
+            .to_string()
+    }
+
+    #[test]
+    fn denied_call_is_answered_by_gateway() {
+        let mut core = core_with(DENY_DELETE);
+        let request = call_line(3, "delete_file", json!({"path": "/tmp/a"}));
+        let actions = core.handle(Event::FromClient(request), Instant::now());
+
+        let reason = "tool \"delete_file\" is on the deny list";
+        assert!(!sent_to_server(&actions));
+        let replies = to_client_json(&actions);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], 3);
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert_eq!(
+            replies[0]["result"]["content"][0]["text"],
+            format!("Blocked by gateway policy: {reason}")
+        );
+        assert_eq!(
+            audits(&actions),
+            [&AuditRecord {
+                tool: "delete_file".into(),
+                arguments: Some(json!({"path": "/tmp/a"})),
+                outcome: Outcome::Denied,
+                duration_ms: 0,
+                attempts: 0,
+                detail: Some(reason.into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn denied_call_leaves_nothing_pending() {
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        core.handle(
+            Event::FromClient(call_line(3, "delete_file", json!({}))),
+            now,
+        );
+        assert_eq!(core.handle(Event::ServerClosed, now), []);
+    }
+
+    #[test]
+    fn allowed_call_still_reaches_the_server() {
+        let mut core = core_with(DENY_DELETE);
+        let request = call_line(4, "read_file", json!({}));
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), Instant::now()),
+            [Action::ToServer(request)]
+        );
+    }
+
+    #[test]
+    fn tools_list_response_hides_denied_tools() {
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        let request = r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#.to_string();
+        assert_eq!(
+            core.handle(Event::FromClient(request.clone()), now),
+            [Action::ToServer(request)]
+        );
+
+        let response = tools_list_response(4, &["read_file", "delete_file", "delete_dir"]);
+        let actions = core.handle(Event::FromServer(response), now);
+
+        let replies = to_client_json(&actions);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(replies[0]["id"], 4);
+        assert_eq!(replies[0]["result"]["nextCursor"], "abc");
+        let tools = replies[0]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0],
+            json!({"name": "read_file", "inputSchema": {"type": "object"}})
+        );
+    }
+
+    #[test]
+    fn tools_list_response_untouched_when_nothing_hidden() {
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        core.handle(
+            Event::FromClient(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#.into()),
+            now,
+        );
+        let response = tools_list_response(4, &["read_file", "write_file"]);
+        assert_eq!(
+            core.handle(Event::FromServer(response.clone()), now),
+            [Action::ToClient(response)]
+        );
+    }
+
+    #[test]
+    fn only_tools_list_responses_are_filtered() {
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        // Another method whose result happens to hold a `tools` array.
+        core.handle(
+            Event::FromClient(r#"{"jsonrpc":"2.0","id":5,"method":"x/other"}"#.into()),
+            now,
+        );
+        let response = tools_list_response(5, &["delete_file"]);
+        assert_eq!(
+            core.handle(Event::FromServer(response.clone()), now),
+            [Action::ToClient(response)]
+        );
+    }
+
+    #[test]
+    fn tools_list_error_response_is_forwarded_unchanged() {
+        let mut core = core_with(DENY_DELETE);
+        let now = Instant::now();
+        core.handle(
+            Event::FromClient(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#.into()),
+            now,
+        );
+        let response =
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"x"}}"#.to_string();
+        assert_eq!(
+            core.handle(Event::FromServer(response.clone()), now),
+            [Action::ToClient(response)]
+        );
+    }
+
+    #[test]
+    fn new_fails_on_invalid_policy_regex() {
+        let config = Config::from_toml(
+            "[[policy.argument_rules]]\ntool = \"x\"\npath = \"p\"\npattern = \"(\"",
+        )
+        .unwrap();
+        assert!(Core::new(&config).is_err());
     }
 
     #[test]
