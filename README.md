@@ -277,6 +277,17 @@ All four agents catch denials with `isPolicyDeniedError(err)` (the canonical pat
 
 **Mock Data Seeder** — generates realistic demo data (3 agents, 50 audit log entries across 7 days, 5 approval tickets) so the dashboard looks populated for demos and development.
 
+### 12. MCP Gateway (`gateway/`)
+
+The gateway is a Rust proxy that sits between an MCP client and an MCP server, on stdio. The SDK governs the calls an agent makes in its own code. The gateway governs the tools an agent reaches over the Model Context Protocol, with no change to the agent or the server.
+
+- **Audit.** Each `tools/call` adds one JSON line to an audit log: tool, arguments, outcome, duration, attempts.
+- **Policy.** Allow and deny lists by tool name pattern, and argument rules by field and regex. A blocked call never reaches the server. Blocked tools are also removed from `tools/list` results.
+- **Timeouts, retries, and cache.** Each is set per tool in `gateway.toml`. Retries and the cache apply only to tools that the config marks as safe.
+- **Clean shutdown.** The gateway stops the server and every process it started. Calls in flight get an error and an audit record.
+
+The gateway runs by itself today, with its own config file and audit file. It does not yet talk to the AgentOS API. See [`gateway/README.md`](gateway/README.md) for the build steps, the config reference, and the behaviour rules.
+
 ---
 
 ## The Dashboard
@@ -369,6 +380,7 @@ The dashboard supports **dark and light themes** with a toggle in the top bar.
 | Backend | Fastify v4, Prisma v5, PostgreSQL 16 |
 | Queue | BullMQ + Redis (optional) |
 | Workflow Engine | Restate v1 (durable execution) + custom DAG engine |
+| MCP Gateway | Rust (stable), Tokio |
 | Frontend | React 18, Vite, TailwindCSS, shadcn/ui |
 | Server State | TanStack Query v5 |
 | Client State | Zustand |
@@ -423,6 +435,12 @@ AgentOS/
 │   └── governance-sdk/         # Provider-agnostic SDK
 │       └── src/                #   + adapters (anthropic / openai / langchain)
 │                               #   + langsmith.ts (opt-in fanout bridge)
+├── gateway/                    # MCP gateway (Rust). A Cargo project of its own,
+│   │                           #   outside the npm workspaces
+│   ├── src/                    # proxy.rs (rules, no I/O), runtime.rs (process,
+│   │                           #   pipes, timers), policy, cache, audit, config
+│   ├── tests/                  # End-to-end tests against a fake MCP server
+│   └── docs/                   # Design spec and implementation plan
 ├── specs/                      # Feature specs (incl. 015-restate-durable-execution)
 └── docs/
     ├── SetUp.md                # Setup guide + API curl reference
@@ -492,9 +510,12 @@ curl -X POST http://localhost:8080/DAGWorkflowEngine/wf-demo-001/run/send \
 - Showcase agents and mock data seeder
 - Durable workflow engine on Restate — DAG validation, topological parallel execution, joins, conditional branching, six node types, durable approval gates, and persisted executions
 - LangSmith fanout bridge in the SDK with isolated buffer/breaker, redaction, and dashboard deep-links
+- MCP gateway in Rust: stdio proxy with an audit log, allow and deny policy, per-tool timeouts, retries, and a result cache
 
 **Planned**
 
+- Gateway link to the control plane: pull policy from the AgentOS API and send audit events to it
+- One gateway in front of many MCP servers, with namespaced tool names
 - Workflow dashboard pages — definition list, execution timeline visualization, and a DAG builder UI
 - REST CRUD over `WorkflowDefinition` / `WorkflowTrigger`, with versioning and RBAC
 - Scheduled / webhook / event trigger dispatchers (schema exists; dispatchers do not)
@@ -512,6 +533,7 @@ See [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) and the `specs/` directory fo
 | [`docs/SetUp.md`](docs/SetUp.md) | How to run locally, environment variables, curl examples for every API endpoint |
 | [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) | Full technical design — data model, API reference, frontend architecture, security, design principles |
 | [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) | Spec-ready reference for in-flight enhancements (durable workflows, LangSmith fanout) |
+| [`gateway/README.md`](gateway/README.md) | MCP gateway: build and run, `gateway.toml` reference, audit outcomes, behaviour rules |
 | `specs/` | Per-feature specifications, implementation plans, research notes, and task checklists |
 
 ---
