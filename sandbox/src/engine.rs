@@ -7,9 +7,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wasmtime::Store;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::{ResourceLimiter, Store, Trap, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+use crate::watch::{RunClock, Watch};
+
+/// How often the engine looks at the clock of a running script.
+const TICK: Duration = Duration::from_millis(10);
 
 /// The caps of one run. See the limits table in the README.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,25 +53,6 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
-    }
-}
-
-/// The time state of one run, as a tool host sees it.
-#[derive(Debug)]
-pub struct RunClock {
-    started: Instant,
-    timeout: Duration,
-    cancel: CancelToken,
-}
-
-impl RunClock {
-    /// The total time the run has left.
-    pub fn remaining(&self) -> Duration {
-        self.timeout.saturating_sub(self.started.elapsed())
-    }
-
-    pub fn cancel(&self) -> &CancelToken {
-        &self.cancel
     }
 }
 
@@ -241,6 +227,10 @@ mod bindings {
 /// The guest, built by `build.rs`: QuickJS and the glue that runs one script.
 const GUEST: &[u8] = include_bytes!(env!("SANDBOX_GUEST_WASM"));
 
+fn stop_error(outcome: Outcome) -> wasmtime::Error {
+    wasmtime::Error::msg(format!("the host stopped the run: {}", outcome.code()))
+}
+
 /// The compiled guest. Cheap to clone. Each run gets a fresh instance.
 #[derive(Clone)]
 pub struct Engine {
@@ -251,6 +241,44 @@ struct Inner {
     engine: wasmtime::Engine,
     component: Component,
     linker: Linker<RunState>,
+    /// Tells the ticker thread to end.
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Caps the memory of one run and remembers a refusal.
+struct MemoryCap {
+    bytes: usize,
+    refused: bool,
+}
+
+impl ResourceLimiter for MemoryCap {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.bytes {
+            self.refused = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(desired <= 1_000_000)
+    }
 }
 
 /// What the host keeps for one run.
@@ -259,8 +287,11 @@ struct RunState {
     table: ResourceTable,
     console: String,
     tool_calls: Vec<ToolCallRecord>,
-    /// Why the host stopped the run. Set just before the host traps.
-    stop: Option<Outcome>,
+    watch: Arc<Watch>,
+    memory: MemoryCap,
+    max_tool_calls: u32,
+    /// Bytes left for console output and the returned value together.
+    output_left: usize,
     /// The way to the thread that owns the `ToolHost`.
     requests: mpsc::Sender<(String, serde_json::Value)>,
     answers: mpsc::Receiver<ToolAnswer>,
@@ -271,8 +302,7 @@ type ToolAnswer = Result<Result<serde_json::Value, ToolFailure>, Interrupted>;
 impl RunState {
     /// Stops the run. The trap unwinds the guest, so a script cannot catch it.
     fn stop(&mut self, outcome: Outcome) -> wasmtime::Error {
-        self.stop.get_or_insert(outcome);
-        wasmtime::Error::msg(format!("the host stopped the run: {}", outcome.code()))
+        stop_error(self.watch.stop(outcome))
     }
 }
 
@@ -293,6 +323,9 @@ impl bindings::ScriptRunnerImports for RunState {
     ) -> wasmtime::Result<Result<String, bindings::ToolFailure>> {
         let args: serde_json::Value = serde_json::from_str(&args)
             .map_err(|error| wasmtime::Error::msg(format!("the guest sent bad JSON: {error}")))?;
+        if self.tool_calls.len() >= self.max_tool_calls as usize {
+            return Err(self.stop(Outcome::LimitCalls));
+        }
         let started = Instant::now();
         let answer = match self.requests.send((name.clone(), args)) {
             Ok(()) => self.answers.recv().unwrap_or(Err(Interrupted::Cancelled)),
@@ -321,23 +354,31 @@ impl bindings::ScriptRunnerImports for RunState {
             Err(Interrupted::Cancelled) => (CallOutcome::Cancelled, Err(Outcome::Cancelled)),
             Err(Interrupted::TimedOut) => (CallOutcome::Cancelled, Err(Outcome::LimitTime)),
         };
+        // The script did not run during the call. The host's work on the
+        // answer is part of the call, so it is not the script's compute time.
+        let duration = started.elapsed();
+        self.watch.add_wait(duration);
         self.tool_calls.push(ToolCallRecord {
             tool: name,
             outcome,
-            duration: started.elapsed(),
+            duration,
         });
         reply.map_err(|outcome| self.stop(outcome))
     }
 
     fn console(&mut self, level: String, text: String) -> wasmtime::Result<()> {
-        match level.as_str() {
-            "warn" | "error" | "debug" => {
-                self.console.push('[');
-                self.console.push_str(&level);
-                self.console.push_str("] ");
-            }
-            _ => {}
+        let prefix = match level.as_str() {
+            "warn" => "[warn] ",
+            "error" => "[error] ",
+            "debug" => "[debug] ",
+            _ => "",
+        };
+        let size = prefix.len() + text.len() + 1;
+        if size > self.output_left {
+            return Err(self.stop(Outcome::LimitOutput));
         }
+        self.output_left -= size;
+        self.console.push_str(prefix);
         self.console.push_str(&text);
         self.console.push('\n');
         Ok(())
@@ -348,17 +389,35 @@ impl Engine {
     /// Compiles the guest. This takes about a second, so do it once per process.
     pub fn new() -> Result<Engine, EngineError> {
         let start = |error: wasmtime::Error| EngineError(format!("{error:#}"));
-        let engine = wasmtime::Engine::new(&wasmtime::Config::new()).map_err(start)?;
+        let mut config = wasmtime::Config::new();
+        config.epoch_interruption(true);
+        let engine = wasmtime::Engine::new(&config).map_err(start)?;
         let component = Component::new(&engine, GUEST).map_err(start)?;
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(start)?;
         bindings::ScriptRunner::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(start)?;
+        // The ticker moves the engine's epoch. A running script meets a
+        // deadline on every tick, and the host reads the run's clock there.
+        let closed = Arc::new(AtomicBool::new(false));
+        let ticker = (engine.clone(), closed.clone());
+        thread::Builder::new()
+            .name("sandbox-ticker".to_string())
+            .spawn(move || {
+                let (engine, closed) = ticker;
+                while !closed.load(Ordering::SeqCst) {
+                    thread::sleep(TICK);
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(|error| EngineError(format!("cannot start the ticker thread: {error}")))?;
+
         Ok(Engine {
             inner: Arc::new(Inner {
                 engine,
                 component,
                 linker,
+                closed,
             }),
         })
     }
@@ -368,23 +427,48 @@ impl Engine {
     /// The script runs on its own thread. This thread serves its tool calls,
     /// because a wasmtime store cannot hold the borrowed `tools`.
     pub fn run(&self, request: RunRequest<'_>, tools: &mut dyn ToolHost) -> RunReport {
-        let clock = RunClock {
-            started: Instant::now(),
-            timeout: Duration::from_millis(request.limits.timeout_ms),
-            cancel: request.cancel.clone(),
-        };
+        let limits = request.limits;
+        let watch = Watch::new(limits, request.cancel.clone());
+        if request.cancel.is_cancelled() {
+            return RunReport::failed(Outcome::Cancelled);
+        }
+        if request.code.len() > limits.max_code_bytes {
+            let mut report = RunReport::failed(Outcome::ScriptError);
+            report.error = Some(ScriptError {
+                name: "CodeTooLarge".to_string(),
+                message: format!(
+                    "the script has {} bytes, and the limit is {}",
+                    request.code.len(),
+                    limits.max_code_bytes
+                ),
+                line: None,
+                column: None,
+            });
+            return report;
+        }
+
         let (requests, incoming) = mpsc::channel::<(String, serde_json::Value)>();
         let (outgoing, answers) = mpsc::channel::<ToolAnswer>();
+        let megabyte = 1 << 20;
         let state = RunState {
             wasi: empty_wasi(),
             table: ResourceTable::new(),
             console: String::new(),
             tool_calls: Vec::new(),
-            stop: None,
+            watch: watch.clone(),
+            memory: MemoryCap {
+                bytes: usize::try_from(limits.memory_mb)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(megabyte),
+                refused: false,
+            },
+            max_tool_calls: limits.max_tool_calls,
+            output_left: limits.max_output_bytes,
             requests,
             answers,
         };
 
+        let clock = RunClock(watch.clone());
         let mut report = thread::scope(|scope| {
             let script = scope.spawn(|| self.execute(request.code, state));
             // The loop ends when the script thread drops its sender.
@@ -398,13 +482,26 @@ impl Engine {
                 .join()
                 .unwrap_or_else(|_| RunReport::failed(Outcome::InternalError))
         });
-        report.duration = clock.started.elapsed();
+        report.duration = watch.elapsed();
+        report.compute = watch.compute_used();
         report
     }
 
     /// Instantiates the guest, runs the script, and reads the outcome.
     fn execute(&self, code: &str, state: RunState) -> RunReport {
+        let watch = state.watch.clone();
         let mut store = Store::new(&self.inner.engine, state);
+        store.limiter(|state| &mut state.memory);
+        // One tick at a time: the callback is the only place that reads the
+        // clock while the script runs. Its error is a trap, which unwinds the
+        // guest. A script cannot catch it.
+        store.set_epoch_deadline(1);
+        let on_tick = watch.clone();
+        store.epoch_deadline_callback(move |_| match on_tick.due() {
+            Some(outcome) => Err(stop_error(on_tick.stop(outcome))),
+            None => Ok(UpdateDeadline::Continue(1)),
+        });
+
         let result = bindings::ScriptRunner::instantiate(
             &mut store,
             &self.inner.component,
@@ -414,13 +511,27 @@ impl Engine {
         let state = store.into_data();
 
         let mut report = RunReport::failed(Outcome::InternalError);
-        match (result, state.stop) {
-            (_, Some(stopped)) => report.outcome = stopped,
-            (Ok(Ok(value)), None) => {
+        report.console = state.console;
+        report.tool_calls = state.tool_calls;
+
+        // A refused memory request decides the outcome, whatever the script did next.
+        if state.memory.refused {
+            report.outcome = Outcome::LimitMemory;
+            return report;
+        }
+        if let Some(stopped) = watch.stopped() {
+            report.outcome = stopped;
+            return report;
+        }
+        match result {
+            Ok(Ok(value)) if value.len() > state.output_left => {
+                report.outcome = Outcome::LimitOutput;
+            }
+            Ok(Ok(value)) => {
                 report.outcome = Outcome::Ok;
                 report.value = Some(value);
             }
-            (Ok(Err(failure)), None) => {
+            Ok(Err(failure)) => {
                 report.outcome = Outcome::ScriptError;
                 report.error = Some(ScriptError {
                     name: failure.name,
@@ -429,10 +540,20 @@ impl Engine {
                     column: failure.column,
                 });
             }
-            (Err(_), None) => {}
+            Err(error) => {
+                // The guest trapped by itself: a stack that ran out, for example.
+                // The trap's kind is the message. It holds no data of the script.
+                if let Some(trap) = error.downcast_ref::<Trap>() {
+                    report.outcome = Outcome::ScriptError;
+                    report.error = Some(ScriptError {
+                        name: "Trap".to_string(),
+                        message: trap.to_string(),
+                        line: None,
+                        column: None,
+                    });
+                }
+            }
         }
-        report.console = state.console;
-        report.tool_calls = state.tool_calls;
         report
     }
 }

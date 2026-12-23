@@ -5,8 +5,10 @@
 #![deny(clippy::print_stdout)]
 
 pub mod engine;
+mod watch;
 
 pub use engine::{
     CallOutcome, CancelToken, Engine, EngineError, FailureKind, Interrupted, Limits, NoTools,
-    Outcome, RunClock, RunReport, RunRequest, ScriptError, ToolCallRecord, ToolFailure, ToolHost,
+    Outcome, RunReport, RunRequest, ScriptError, ToolCallRecord, ToolFailure, ToolHost,
 };
+pub use watch::RunClock;
