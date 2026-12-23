@@ -595,3 +595,29 @@ async fn audit_file_never_holds_a_secret_from_arguments() {
     );
     assert!(!finished.audit_text.contains(&token()));
 }
+
+#[tokio::test]
+async fn blocks_a_call_with_a_secret_in_its_arguments() {
+    let mut gateway = Session::gateway("[scan.arguments]\naction = \"block\"").await;
+    let blocked = gateway.call(1, "echo", json!({"text": token()})).await;
+    assert_eq!(blocked["result"]["isError"], true);
+    let text = text_of(&blocked);
+    assert!(text.contains("Blocked by gateway scan"), "{text}");
+    assert!(text.contains("github_token"), "{text}");
+    assert!(!text.contains(&token()), "{text}");
+
+    let echo = gateway.call(2, "echo", json!({"text": "hi"})).await;
+    assert_eq!(text_of(&echo), "hi");
+    let finished = gateway.finish().await;
+    assert_eq!(outcomes(&finished.audit), ["denied", "ok"]);
+    assert!(!finished.audit_text.contains(&token()));
+}
+
+#[tokio::test]
+async fn sends_redacted_arguments_to_the_server() {
+    let config = "[scan.arguments]\naction = \"redact\"\n[scan.results]\naction = \"off\"";
+    let mut gateway = Session::gateway(config).await;
+    // The server echoes what it received.
+    let echo = gateway.call(1, "echo", json!({"text": token()})).await;
+    assert_eq!(text_of(&echo), "[REDACTED:github_token]");
+}

@@ -85,6 +85,25 @@ An argument that is not a string is matched on its JSON text.
 A blocked call never reaches the server. The client gets a tool result with `isError: true` and the reason, so the model can adapt.
 Tools that the deny list or the default blocks are also removed from `tools/list` results.
 
+## Scanning
+
+The gateway scans tool calls for secrets and personal data, with the rules of the [`scanner`](../scanner/README.md) crate.
+A finding is replaced by a marker that names the rule, like `[REDACTED:github_token]`.
+Each of the targets below has its own rule groups: `secret`, `generic`, `pii`.
+
+**Audit log.** Always on, with all three groups. See [Audit log](#audit-log). `groups = []` turns it off.
+
+**Tool arguments**, on their way to the server. Off by default, because many tools need a token in their arguments to work.
+
+| `action` | What happens to a call with a finding |
+|---|---|
+| `off` | Nothing. The arguments are not scanned. |
+| `redact` | The server gets the arguments with markers in place of the findings. |
+| `block` | The call never reaches the server. The client gets an `isError` result that names the argument and the rule. The audit outcome is `denied`. |
+
+- Policy runs first, on the arguments as the client sent them. The scan runs next, before the cache.
+- With `redact`, a retry sends the same redacted arguments, and the cache key is made from them.
+
 ## Timeouts, retries, and cache
 
 All three are off until the config turns them on.
@@ -127,7 +146,25 @@ grace_ms = 2000                    # time the server gets to exit before it is k
 timeout_ms = 5000                  # no default
 retry = false
 cache_ttl_ms = 60000               # no default: without it, results are not cached
+
+[scan]
+disable = []                       # rule ids to turn off, example: ["phone_number"]
+allow = []                         # exact values that are never findings
+
+[[scan.rules]]                     # no default; a custom rule, as many as needed
+id = "employee_id"
+group = "pii"                      # "secret", "generic", or "pii"
+pattern = 'EMP-\d{6}'
+
+[scan.audit]
+groups = ["secret", "generic", "pii"]   # [] logs arguments as sent
+
+[scan.arguments]
+action = "off"                     # or "redact", "block"
+groups = ["secret"]
 ```
+
+An invalid `[scan]` section stops the gateway at start, like an invalid policy pattern.
 
 ## Behaviour
 

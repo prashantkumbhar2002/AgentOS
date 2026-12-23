@@ -26,7 +26,7 @@ use crate::message::{
     cancelled_notification, result_reply, rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
-use crate::scan::Scanners;
+use crate::scan::{ArgumentCheck, Scanners};
 
 /// Something that happened outside the core.
 #[derive(Debug)]
@@ -77,6 +77,8 @@ struct Call {
     /// answer always names the attempt it belongs to.
     server_id: Id,
     tool: String,
+    /// The arguments as the client sent them. The audit scanner reads these,
+    /// also when the server got a redacted copy.
     arguments: Value,
     started: Instant,
     /// The number of the current attempt. The first one is 1.
@@ -247,11 +249,38 @@ impl Core {
             ];
         }
 
-        // Policy has passed. A cached result now answers the call without the server.
+        // Policy has passed, on the arguments as the client sent them. Now the
+        // scan decides what the server may see of them.
+        let mut request = message.value;
+        let mut sent_arguments = arguments.clone();
+        match self.scanners.check_arguments(&tool, &mut sent_arguments) {
+            ArgumentCheck::Pass => {}
+            ArgumentCheck::Redacted => {
+                request["params"]["arguments"] = sent_arguments.clone();
+            }
+            ArgumentCheck::Blocked(reason) => {
+                let text = format!("Blocked by gateway scan: {reason}");
+                let record = self.audit_record(
+                    tool,
+                    Some(&arguments),
+                    Outcome::Denied,
+                    Timing::NOT_SENT,
+                    Some(reason),
+                    Vec::new(),
+                );
+                return vec![
+                    Action::ToClient(tool_error_reply(&client_id, &text)),
+                    Action::Audit(record),
+                ];
+            }
+        }
+
+        // A cached result now answers the call without the server. The key is
+        // made from what the server would get, since that decides its answer.
         let cache_slot = self
             .config
             .cache_ttl(&tool)
-            .map(|ttl| (cache_key(&tool, &arguments), ttl));
+            .map(|ttl| (cache_key(&tool, &sent_arguments), ttl));
         if let Some((key, _)) = &cache_slot
             && let Some(result) = self.cache.get(key, now)
         {
@@ -272,10 +301,7 @@ impl Core {
         let number = self.next_call;
         self.next_call += 1;
         let timeout = self.config.timeout_for(&tool);
-        let retry_request = self
-            .config
-            .retry_enabled(&tool)
-            .then(|| message.value.clone());
+        let retry_request = self.config.retry_enabled(&tool).then(|| request.clone());
         let call = Call {
             server_id: client_id.clone(),
             client_id,
@@ -292,7 +318,7 @@ impl Core {
             .insert(call.server_id.clone(), number);
         self.calls.insert(number, call);
 
-        let mut actions = vec![to_server(&message)];
+        let mut actions = vec![Action::ToServer(request.to_string())];
         if let Some(after) = timeout {
             actions.push(Action::StartTimer {
                 call: number,
@@ -2226,5 +2252,169 @@ mod tests {
         let config = Config::from_toml("[scan]\ndisable = [\"nope\"]").unwrap();
         let error = Core::new(&config).err().expect("new must fail");
         assert!(format!("{error:#}").contains("nope"), "{error:#}");
+    }
+
+    // ---- Scanning: tool arguments ----
+
+    const REDACT_ARGUMENTS: &str = "[scan.arguments]\naction = \"redact\"";
+    const BLOCK_ARGUMENTS: &str = "[scan.arguments]\naction = \"block\"";
+
+    #[test]
+    fn arguments_pass_to_the_server_by_default() {
+        let mut core = core();
+        let (request, _) = echo_call(&mut core, json!({"text": token()}));
+        assert_eq!(
+            to_server_json(&request),
+            serde_json::from_str::<Value>(&call_line(1, "echo", json!({"text": token()}))).unwrap()
+        );
+    }
+
+    #[test]
+    fn redact_sends_the_marker_to_the_server() {
+        let mut core = core_with(REDACT_ARGUMENTS);
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": token(), "n": 5},
+                "_meta": {"progressToken": "p1"}}})
+        .to_string();
+        let request = core.handle(Event::FromClient(line), Instant::now());
+        // Only the secret changes. Every other member is as the client sent it.
+        assert_eq!(
+            to_server_json(&request),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"text": TOKEN_MARKER, "n": 5},
+                    "_meta": {"progressToken": "p1"}}})
+        );
+    }
+
+    #[test]
+    fn redact_leaves_clean_arguments_alone() {
+        let mut core = core_with(REDACT_ARGUMENTS);
+        let (request, answer) = echo_call(&mut core, json!({"text": "hi"}));
+        assert_eq!(
+            to_server_json(&request)["params"]["arguments"],
+            json!({"text": "hi"})
+        );
+        assert!(audits(&answer)[0].findings.is_empty());
+    }
+
+    #[test]
+    fn the_audit_record_of_a_redacted_call_reports_the_finding() {
+        let mut core = core_with(REDACT_ARGUMENTS);
+        let (_, answer) = echo_call(&mut core, json!({"text": token()}));
+        let record = audits(&answer)[0];
+        assert_eq!(record.outcome, Outcome::Ok);
+        assert_eq!(record.arguments, Some(json!({"text": TOKEN_MARKER})));
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+    }
+
+    #[test]
+    fn redacted_arguments_share_a_cache_entry() {
+        let mut core = core_with(&format!("{REDACT_ARGUMENTS}\n{CACHE}"));
+        let t0 = Instant::now();
+        let other_token = format!("ghp_{}", "B".repeat(36));
+        let first = counter_call(&mut core, 1, json!({"key": token()}), "1", t0);
+        assert!(sent_to_server(&first));
+        // The server sees the same marker for both tokens, so its answer is the same.
+        let second = counter_call(&mut core, 2, json!({"key": other_token}), "2", t0 + ms(500));
+        assert!(!sent_to_server(&second));
+        assert_eq!(audits(&second)[0].outcome, Outcome::CacheHit);
+    }
+
+    #[test]
+    fn a_retry_resends_the_redacted_arguments() {
+        let mut core = core_with(&format!("{REDACT_ARGUMENTS}\n{RETRY}"));
+        let t0 = Instant::now();
+        let first = core.handle(
+            Event::FromClient(call_line(6, "flaky", json!({"text": token()}))),
+            t0,
+        );
+        assert_eq!(
+            to_server_json(&first)["params"]["arguments"]["text"],
+            TOKEN_MARKER
+        );
+        core.handle(Event::FromServer(error_line(json!(6), "boom")), t0);
+        let retry = core.handle(Event::RetryDue { call: 1 }, t0 + ms(200));
+        let resent = to_server_json(&retry);
+        assert_eq!(resent["params"]["arguments"]["text"], TOKEN_MARKER);
+        assert!(!resent.to_string().contains(&token()));
+    }
+
+    #[test]
+    fn block_answers_with_a_tool_error() {
+        let mut core = core_with(BLOCK_ARGUMENTS);
+        let (request, _) = echo_call(&mut core, json!({"text": token()}));
+        assert!(!sent_to_server(&request));
+        let reason = "argument \"text\" of tool \"echo\" holds sensitive data (rule github_token)";
+        assert_eq!(
+            to_client_json(&request),
+            [
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                "content": [{"type": "text", "text": format!("Blocked by gateway scan: {reason}")}]}})
+            ]
+        );
+        assert_eq!(
+            audits(&request),
+            [&AuditRecord {
+                tool: "echo".into(),
+                arguments: Some(json!({"text": TOKEN_MARKER})),
+                outcome: Outcome::Denied,
+                duration_ms: 0,
+                attempts: 0,
+                detail: Some(reason.to_string()),
+                findings: vec![found(Place::Arguments, "github_token", 1)],
+            }]
+        );
+    }
+
+    #[test]
+    fn block_leaves_nothing_pending() {
+        let mut core = core_with(BLOCK_ARGUMENTS);
+        let now = Instant::now();
+        core.handle(
+            Event::FromClient(call_line(1, "echo", json!({"text": token()}))),
+            now,
+        );
+        assert!(core.handle(Event::ServerClosed, now).is_empty());
+    }
+
+    #[test]
+    fn block_lets_clean_arguments_through() {
+        let mut core = core_with(BLOCK_ARGUMENTS);
+        let (request, _) = echo_call(&mut core, json!({"text": "hi"}));
+        assert!(sent_to_server(&request));
+    }
+
+    #[test]
+    fn policy_runs_before_the_scan() {
+        let mut core = core_with(&format!("[policy]\ndeny = [\"echo\"]\n{BLOCK_ARGUMENTS}"));
+        let (request, _) = echo_call(&mut core, json!({"text": token()}));
+        let text = to_client_json(&request)[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.starts_with("Blocked by gateway policy:"), "{text}");
+    }
+
+    #[test]
+    fn the_scan_runs_before_the_cache() {
+        // A blocked call must not be answered from the cache either.
+        let mut core = core_with(&format!("{BLOCK_ARGUMENTS}\n{CACHE}"));
+        let t0 = Instant::now();
+        let first = counter_call(&mut core, 1, json!({"key": token()}), "1", t0);
+        let second = counter_call(&mut core, 2, json!({"key": token()}), "2", t0);
+        for actions in [first, second] {
+            assert!(!sent_to_server(&actions));
+            assert_eq!(audits(&actions)[0].outcome, Outcome::Denied);
+        }
+    }
+
+    #[test]
+    fn block_ignores_groups_it_does_not_hold() {
+        let mut core = core_with(BLOCK_ARGUMENTS);
+        let (request, _) = echo_call(&mut core, json!({"to": "jane@example.com"}));
+        assert!(sent_to_server(&request));
     }
 }
