@@ -4,15 +4,18 @@
 //! `run_code` tool and passes every other message through. The core does no
 //! I/O and starts no thread. `runtime` does both.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use mcp_gateway::message::{INVALID_REQUEST, Id, Kind, Message, result_reply, rpc_error_reply};
+use mcp_gateway::message::{
+    INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, result_reply,
+    rpc_error_reply, tool_error_reply,
+};
 use serde_json::{Value, json};
 
 use crate::api::typescript_api;
 use crate::config::SandboxConfig;
-use crate::engine::{RunReport, ToolAnswer};
-use crate::tools::{Tool, ToolList};
+use crate::engine::{FailureKind, Interrupted, Outcome, RunReport, ToolAnswer, ToolFailure};
+use crate::tools::{Tool, ToolList, script_value};
 
 /// Something that happened outside the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +96,20 @@ struct ClientList {
     first_page: bool,
 }
 
+/// One `run_code` call.
+struct Run {
+    /// The client's request.
+    request: Id,
+    /// The client's line, for a session that turns out to have no tools.
+    raw: String,
+    code: String,
+    active: bool,
+    /// The tool call that waits for the child's answer.
+    inner: Option<Id>,
+    /// The run must end, and its request needs no reply any more.
+    ended: bool,
+}
+
 /// The state of one session.
 pub struct Proxy {
     tool_name: String,
@@ -113,6 +130,11 @@ pub struct Proxy {
     held_pages: Vec<(ClientList, Message)>,
     /// Client listings that the sandbox answers itself, waiting for `entry`.
     waiting_lists: Vec<(Id, String)>,
+    max_active: usize,
+    last_run: u64,
+    /// Waiting and active runs. The order of the numbers is the order of arrival.
+    runs: BTreeMap<u64, Run>,
+    child_closed: bool,
 }
 
 impl Proxy {
@@ -131,6 +153,10 @@ impl Proxy {
             client_lists: HashMap::new(),
             held_pages: Vec::new(),
             waiting_lists: Vec::new(),
+            max_active: config.limits.max_concurrent_runs,
+            last_run: 0,
+            runs: BTreeMap::new(),
+            child_closed: false,
         }
     }
 
@@ -139,11 +165,13 @@ impl Proxy {
         match event {
             Event::FromClient(line) => self.on_client(Message::parse(line), &mut out),
             Event::FromChild(line) => self.on_child(Message::parse(line), &mut out),
-            Event::ClientClosed
-            | Event::ChildClosed
-            | Event::ToolCall { .. }
-            | Event::ToolCallAbandoned { .. }
-            | Event::RunDone { .. } => {}
+            Event::ClientClosed => self.client_closed(&mut out),
+            Event::ChildClosed => self.child_closed(&mut out),
+            Event::ToolCall { run, name, args } => self.tool_call(run, &name, &args, &mut out),
+            Event::ToolCallAbandoned { run } => {
+                self.cancel_inner(run, &mut out);
+            }
+            Event::RunDone { run, report } => self.run_done(run, report, &mut out),
         }
         out
     }
@@ -164,8 +192,23 @@ impl Proxy {
             Kind::Request { id, method } if self.mode != Mode::Off => match method.as_str() {
                 "initialize" => self.initialize = Some(id.clone()),
                 "tools/list" => return self.client_list(id.clone(), message, out),
+                "tools/call" => {
+                    if let Some((name, arguments)) = message.tool_call()
+                        && name == self.tool_name
+                    {
+                        return self.run_code(id.clone(), &arguments, message.raw, out);
+                    }
+                }
                 _ => {}
             },
+            Kind::Notification { method } if method == "notifications/cancelled" => {
+                let id = message.value.pointer("/params/requestId");
+                if let Some(id) = id.and_then(Id::from_value)
+                    && self.client_cancel(&id, out)
+                {
+                    return;
+                }
+            }
             Kind::Notification { method } if method == "notifications/initialized" => {
                 out.push(Action::ToChild(message.raw));
                 self.initialized = true;
@@ -257,6 +300,9 @@ impl Proxy {
         for (_, page) in self.held_pages.drain(..) {
             out.push(Action::ToClient(page.raw));
         }
+        for (_, run) in std::mem::take(&mut self.runs) {
+            out.push(Action::ToChild(run.raw));
+        }
     }
 
     // ---- The sandbox's own listing ----
@@ -298,9 +344,20 @@ impl Proxy {
             .as_ref()
             .is_some_and(|listing| listing.id == *id)
         {
-            self.own_page(message, out);
+            return self.own_page(message, out);
         }
+        let waiting = self
+            .runs
+            .iter_mut()
+            .find(|(_, run)| run.inner.as_ref() == Some(id));
         // Anything else is late: nobody waits for it.
+        if let Some((number, run)) = waiting {
+            run.inner = None;
+            out.push(Action::AnswerToolCall {
+                run: *number,
+                answer: Ok(tool_answer(&message.value)),
+            });
+        }
     }
 
     fn own_page(&mut self, message: &Message, out: &mut Vec<Action>) {
@@ -374,6 +431,7 @@ impl Proxy {
             out.push(self.page(&entry, &list, message));
         }
         self.entry = Some(entry);
+        self.start_runs(out);
     }
 
     /// One page of the child's list, as the client gets it.
@@ -398,6 +456,233 @@ impl Proxy {
         }
         Action::ToClient(value.to_string())
     }
+}
+
+impl Proxy {
+    // ---- Runs ----
+
+    /// A client calls the sandbox's tool.
+    fn run_code(&mut self, request: Id, arguments: &Value, raw: String, out: &mut Vec<Action>) {
+        let members = arguments.as_object();
+        let code = members
+            .filter(|members| members.len() == 1)
+            .and_then(|members| members.get("code"))
+            .and_then(Value::as_str);
+        let Some(code) = code else {
+            let text = format!("{} takes one argument: code, a string", self.tool_name);
+            out.push(Action::ToClient(tool_error_reply(&request, &text)));
+            return;
+        };
+        self.list_without_handshake(out);
+        self.last_run += 1;
+        let run = Run {
+            request,
+            raw,
+            code: code.to_string(),
+            active: false,
+            inner: None,
+            ended: false,
+        };
+        self.runs.insert(self.last_run, run);
+        self.start_runs(out);
+    }
+
+    /// Starts waiting runs, oldest first, while there is a free slot.
+    fn start_runs(&mut self, out: &mut Vec<Action>) {
+        if self.entry.is_none() || self.child_closed {
+            return;
+        }
+        let active = self.runs.values().filter(|run| run.active).count();
+        let free = self.max_active.saturating_sub(active);
+        for (number, run) in self
+            .runs
+            .iter_mut()
+            .filter(|(_, run)| !run.active)
+            .take(free)
+        {
+            run.active = true;
+            out.push(Action::StartRun {
+                run: *number,
+                code: run.code.clone(),
+            });
+        }
+    }
+
+    fn tool_call(&mut self, number: u64, name: &str, args: &Value, out: &mut Vec<Action>) {
+        let mut answer = |answer| {
+            out.push(Action::AnswerToolCall {
+                run: number,
+                answer,
+            });
+        };
+        // The run was told to end while this call was on its way here.
+        if self.runs.get(&number).is_none_or(|run| run.ended) {
+            return answer(Err(Interrupted::Cancelled));
+        }
+        // The list never holds the sandbox's own tool.
+        if !self.tools.contains(name) {
+            return answer(Ok(Err(ToolFailure {
+                kind: FailureKind::UnknownTool,
+                message: format!("no tool named \"{name}\""),
+            })));
+        }
+        let id = self.own_id();
+        out.push(Action::ToChild(
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            })
+            .to_string(),
+        ));
+        if let Some(run) = self.runs.get_mut(&number) {
+            run.inner = Some(id);
+        }
+    }
+
+    /// Cancels the tool call in flight at the child. `false` when there is none.
+    fn cancel_inner(&mut self, number: u64, out: &mut Vec<Action>) -> bool {
+        let inner = self.runs.get_mut(&number).and_then(|run| run.inner.take());
+        let Some(id) = inner else {
+            return false;
+        };
+        if !self.child_closed {
+            out.push(Action::ToChild(cancelled_notification(
+                &id,
+                "the run ended",
+            )));
+        }
+        true
+    }
+
+    /// Ends an active run. Its request gets no reply from `run_done`.
+    fn end_run(&mut self, number: u64, out: &mut Vec<Action>) {
+        out.push(Action::CancelRun { run: number });
+        if self.cancel_inner(number, out) {
+            out.push(Action::AnswerToolCall {
+                run: number,
+                answer: Err(Interrupted::Cancelled),
+            });
+        }
+        if let Some(run) = self.runs.get_mut(&number) {
+            run.ended = true;
+        }
+    }
+
+    /// The client cancels a request. `false` when the request is not one of the sandbox's.
+    fn client_cancel(&mut self, request: &Id, out: &mut Vec<Action>) -> bool {
+        if let Some(at) = self.waiting_lists.iter().position(|(id, _)| id == request) {
+            self.waiting_lists.remove(at);
+            return true;
+        }
+        let found = self
+            .runs
+            .iter()
+            .find(|(_, run)| run.request == *request && !run.ended)
+            .map(|(number, run)| (*number, run.active));
+        match found {
+            Some((number, true)) => self.end_run(number, out),
+            Some((number, false)) => {
+                self.runs.remove(&number);
+            }
+            None => return false,
+        }
+        true
+    }
+
+    fn run_done(&mut self, number: u64, report: RunReport, out: &mut Vec<Action>) {
+        // A script thread can end while its call is on its way to the child.
+        self.cancel_inner(number, out);
+        let Some(run) = self.runs.remove(&number) else {
+            return;
+        };
+        if !run.ended {
+            out.push(Action::ToClient(run_reply(&run.request, &report)));
+        }
+        out.push(Action::Log {
+            run: number,
+            code: run.code,
+            report,
+        });
+        self.start_runs(out);
+    }
+
+    // ---- The end of the session ----
+
+    /// Drops the waiting runs and ends the active ones. Returns the requests without a reply.
+    fn end_all_runs(&mut self, out: &mut Vec<Action>) -> Vec<Id> {
+        let mut open = Vec::new();
+        for (number, run) in std::mem::take(&mut self.runs) {
+            if !run.ended {
+                open.push(run.request.clone());
+            }
+            if run.active {
+                self.runs.insert(number, run);
+            }
+        }
+        let active: Vec<u64> = self.runs.keys().copied().collect();
+        for number in active {
+            self.end_run(number, out);
+        }
+        open
+    }
+
+    fn client_closed(&mut self, out: &mut Vec<Action>) {
+        self.end_all_runs(out);
+    }
+
+    fn child_closed(&mut self, out: &mut Vec<Action>) {
+        self.child_closed = true;
+        let mut open = self.end_all_runs(out);
+        open.extend(self.waiting_lists.drain(..).map(|(id, _)| id));
+        for (_, page) in self.held_pages.drain(..) {
+            open.extend(page.value.get("id").and_then(Id::from_value));
+        }
+        for id in open {
+            out.push(Action::ToClient(rpc_error_reply(
+                Some(&id),
+                SERVER_EXITED,
+                "the server process ended",
+            )));
+        }
+    }
+}
+
+/// What a script gets from the child's answer to a tool call.
+fn tool_answer(answer: &Value) -> Result<Value, ToolFailure> {
+    if let Some(result) = answer.get("result") {
+        return script_value(result);
+    }
+    let message = answer.pointer("/error/message").and_then(Value::as_str);
+    Err(ToolFailure {
+        kind: FailureKind::RpcError,
+        message: message
+            .unwrap_or("the server gave an error with no message")
+            .to_string(),
+    })
+}
+
+/// The answer to a `run_code` request.
+fn run_reply(request: &Id, report: &RunReport) -> String {
+    let text = match (report.outcome, &report.value, &report.error) {
+        (Outcome::Ok, Some(value), _) => value.clone(),
+        (Outcome::ScriptError, _, Some(error)) => error.to_string(),
+        (Outcome::Ok | Outcome::ScriptError | Outcome::InternalError, _, _) => {
+            "The sandbox failed to run the script.".to_string()
+        }
+        (stopped, _, _) => format!("The run stopped: {}.", stopped.code()),
+    };
+    let mut content = vec![json!({"type": "text", "text": text})];
+    if !report.console.is_empty() {
+        let console = format!("console:\n{}", report.console);
+        content.push(json!({"type": "text", "text": console}));
+    }
+    let mut result = json!({"content": content});
+    if report.outcome != Outcome::Ok {
+        result["isError"] = json!(true);
+    }
+    result_reply(request, &result)
 }
 
 /// The fixed part of the tool description. The typed API follows it.
@@ -433,7 +718,10 @@ fn only_entry(id: &Id, entry: &Value) -> Action {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::engine::ScriptError;
 
     // ---- Helpers ----
 
@@ -878,5 +1166,496 @@ mod tests {
                 json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}).to_string();
             assert_eq!(child(&mut proxy, &changed), [Action::ToClient(changed)]);
         }
+    }
+
+    // ---- Runs ----
+
+    fn call(id: u64, arguments: Value) -> String {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_code","arguments":arguments}})
+            .to_string()
+    }
+
+    fn start(run: u64, code: &str) -> Action {
+        Action::StartRun {
+            run,
+            code: code.to_string(),
+        }
+    }
+
+    /// A session with one tool, `echo`, and these runs started from the client ids 10, 11, ...
+    fn running(count: u64) -> Proxy {
+        let mut proxy = ready("", &["echo"]);
+        for run in 1..=count {
+            let actions = client(&mut proxy, call(9 + run, json!({"code": "return 1;"})));
+            assert_eq!(actions, [start(run, "return 1;")]);
+        }
+        proxy
+    }
+
+    fn tool_call(proxy: &mut Proxy, run: u64, name: &str) -> Vec<Action> {
+        proxy.handle(Event::ToolCall {
+            run,
+            name: name.to_string(),
+            args: json!({"run": run}),
+        })
+    }
+
+    /// The own `tools/call` request for `echo` in a run.
+    fn inner_call(n: u64, run: u64) -> Action {
+        Action::ToChild(
+            json!({"jsonrpc":"2.0","id":format!("mcp-sandbox:{n}"),"method":"tools/call",
+                "params":{"name":"echo","arguments":{"run":run}}})
+            .to_string(),
+        )
+    }
+
+    fn inner_answer(n: u64, text: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":format!("mcp-sandbox:{n}"),"result":{"content":[{"type":"text","text":text}]}})
+    }
+
+    fn answered(run: u64, answer: ToolAnswer) -> Action {
+        Action::AnswerToolCall { run, answer }
+    }
+
+    fn failure(kind: FailureKind, message: &str) -> ToolAnswer {
+        Ok(Err(ToolFailure {
+            kind,
+            message: message.to_string(),
+        }))
+    }
+
+    fn report(outcome: Outcome) -> RunReport {
+        RunReport {
+            outcome,
+            value: (outcome == Outcome::Ok).then(|| "{\"a\":1}".to_string()),
+            console: String::new(),
+            error: None,
+            duration: Duration::from_millis(5),
+            compute: Duration::from_millis(1),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn done(proxy: &mut Proxy, run: u64, report: &RunReport) -> Vec<Action> {
+        proxy.handle(Event::RunDone {
+            run,
+            report: report.clone(),
+        })
+    }
+
+    fn logged(run: u64, code: &str, report: &RunReport) -> Action {
+        Action::Log {
+            run,
+            code: code.to_string(),
+            report: report.clone(),
+        }
+    }
+
+    fn cancel(proxy: &mut Proxy, id: u64) -> Vec<Action> {
+        client(
+            proxy,
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}),
+        )
+    }
+
+    /// The `requestId` of a cancel notification to the child.
+    fn cancelled_at_child(action: &Action) -> String {
+        let Action::ToChild(line) = action else {
+            panic!("{action:?}");
+        };
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["method"], "notifications/cancelled");
+        value["params"]["requestId"].as_str().unwrap().to_string()
+    }
+
+    /// The JSON-RPC answer in the one action that goes to the client.
+    fn reply(actions: &[Action]) -> Value {
+        let lines: Vec<&String> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ToClient(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        let [line] = lines.as_slice() else {
+            panic!("expected one answer: {actions:?}");
+        };
+        serde_json::from_str(line).unwrap()
+    }
+
+    fn texts(reply: &Value) -> Vec<&str> {
+        reply["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["text"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_run_starts_for_a_valid_call() {
+        let mut proxy = ready("", &["echo"]);
+        let actions = client(&mut proxy, call(10, json!({"code": "return 1;"})));
+        assert_eq!(actions, [start(1, "return 1;")]);
+    }
+
+    #[test]
+    fn a_call_with_bad_arguments_is_a_tool_error_and_starts_nothing() {
+        let mut proxy = ready("", &["echo"]);
+        let missing =
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run_code"}})
+                .to_string();
+        for line in [
+            call(10, json!({})),
+            call(10, json!({"code": 5})),
+            call(10, json!({"code": "return 1;", "language": "js"})),
+            call(10, json!("return 1;")),
+            missing,
+        ] {
+            let actions = client(&mut proxy, &line);
+            assert_eq!(actions.len(), 1, "{actions:?}");
+            let reply = reply(&actions);
+            assert_eq!(reply["id"], 10);
+            assert_eq!(reply["result"]["isError"], true, "{line}");
+        }
+        // The next good call is run 1.
+        let actions = client(&mut proxy, call(11, json!({"code": "x"})));
+        assert_eq!(actions, [start(1, "x")]);
+    }
+
+    #[test]
+    fn runs_wait_for_the_tool_list() {
+        let mut proxy = proxy();
+        initialize(&mut proxy);
+        assert_eq!(client(&mut proxy, call(10, json!({"code": "a"}))), []);
+        assert_eq!(client(&mut proxy, call(11, json!({"code": "b"}))), []);
+        assert_eq!(
+            child(&mut proxy, list_answer("mcp-sandbox:1", &["echo"])),
+            [start(1, "a"), start(2, "b")]
+        );
+    }
+
+    #[test]
+    fn a_waiting_call_passes_on_when_the_server_has_no_tools() {
+        let mut proxy = proxy();
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}});
+        client(&mut proxy, init);
+        let line = call(10, json!({"code": "a"}));
+        assert_eq!(client(&mut proxy, &line), []);
+        let actions = child(
+            &mut proxy,
+            json!({"jsonrpc":"2.0","id":0,"result":{"capabilities":{}}}),
+        );
+        assert_eq!(actions.last(), Some(&Action::ToChild(line)));
+    }
+
+    #[test]
+    fn runs_past_the_concurrency_limit_wait_in_order() {
+        let mut proxy = ready("[limits]\nmax_concurrent_runs = 2", &["echo"]);
+        for (id, code) in [(10, "a"), (11, "b")] {
+            assert_eq!(client(&mut proxy, call(id, json!({"code": code}))).len(), 1);
+        }
+        assert_eq!(client(&mut proxy, call(12, json!({"code": "c"}))), []);
+        assert_eq!(client(&mut proxy, call(13, json!({"code": "d"}))), []);
+        let actions = done(&mut proxy, 2, &report(Outcome::Ok));
+        assert_eq!(actions.last(), Some(&start(3, "c")));
+        let actions = done(&mut proxy, 1, &report(Outcome::Ok));
+        assert_eq!(actions.last(), Some(&start(4, "d")));
+    }
+
+    #[test]
+    fn a_finished_run_frees_a_slot_for_a_waiting_one() {
+        let mut proxy = ready("[limits]\nmax_concurrent_runs = 1", &["echo"]);
+        client(&mut proxy, call(10, json!({"code": "a"})));
+        assert_eq!(client(&mut proxy, call(11, json!({"code": "b"}))), []);
+        // A cancelled run holds its slot until its thread ends.
+        assert_eq!(cancel(&mut proxy, 10), [Action::CancelRun { run: 1 }]);
+        let cancelled = report(Outcome::Cancelled);
+        assert_eq!(
+            done(&mut proxy, 1, &cancelled),
+            [logged(1, "a", &cancelled), start(2, "b")]
+        );
+    }
+
+    #[test]
+    fn an_inner_call_goes_to_the_child_with_a_sandbox_id() {
+        let mut proxy = running(1);
+        assert_eq!(tool_call(&mut proxy, 1, "echo"), [inner_call(2, 1)]);
+    }
+
+    #[test]
+    fn an_inner_answer_goes_to_the_run_and_not_to_the_client() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        assert_eq!(
+            child(&mut proxy, inner_answer(2, "hi")),
+            [answered(1, Ok(Ok(json!("hi"))))]
+        );
+    }
+
+    #[test]
+    fn an_inner_tool_error_and_rpc_error_are_failures() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        let tool_error = json!({"jsonrpc":"2.0","id":"mcp-sandbox:2","result":{"isError":true,"content":[{"type":"text","text":"bad input"}]}});
+        assert_eq!(
+            child(&mut proxy, tool_error),
+            [answered(1, failure(FailureKind::ToolError, "bad input"))]
+        );
+        tool_call(&mut proxy, 1, "echo");
+        let rpc_error =
+            json!({"jsonrpc":"2.0","id":"mcp-sandbox:3","error":{"code":-32000,"message":"boom"}});
+        assert_eq!(
+            child(&mut proxy, rpc_error),
+            [answered(1, failure(FailureKind::RpcError, "boom"))]
+        );
+    }
+
+    #[test]
+    fn a_call_to_an_unlisted_tool_sends_nothing() {
+        let mut proxy = running(1);
+        assert_eq!(
+            tool_call(&mut proxy, 1, "nope"),
+            [answered(
+                1,
+                failure(FailureKind::UnknownTool, "no tool named \"nope\"")
+            )]
+        );
+    }
+
+    #[test]
+    fn a_script_cannot_call_run_code() {
+        // Also not when the child lists a tool with that name.
+        let mut proxy = proxy();
+        initialize(&mut proxy);
+        child(&mut proxy, list_answer("mcp-sandbox:1", &["run_code"]));
+        client(&mut proxy, call(10, json!({"code": "x"})));
+        assert_eq!(
+            tool_call(&mut proxy, 1, "run_code"),
+            [answered(
+                1,
+                failure(FailureKind::UnknownTool, "no tool named \"run_code\"")
+            )]
+        );
+    }
+
+    #[test]
+    fn inner_answers_reach_the_right_run() {
+        let mut proxy = running(2);
+        assert_eq!(tool_call(&mut proxy, 1, "echo"), [inner_call(2, 1)]);
+        assert_eq!(tool_call(&mut proxy, 2, "echo"), [inner_call(3, 2)]);
+        assert_eq!(
+            child(&mut proxy, inner_answer(3, "two")),
+            [answered(2, Ok(Ok(json!("two"))))]
+        );
+        assert_eq!(
+            child(&mut proxy, inner_answer(2, "one")),
+            [answered(1, Ok(Ok(json!("one"))))]
+        );
+    }
+
+    #[test]
+    fn an_abandoned_call_is_cancelled_at_the_child() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        let actions = proxy.handle(Event::ToolCallAbandoned { run: 1 });
+        assert_eq!(actions.len(), 1);
+        assert_eq!(cancelled_at_child(&actions[0]), "mcp-sandbox:2");
+        // Nothing is in flight any more.
+        assert_eq!(proxy.handle(Event::ToolCallAbandoned { run: 1 }), []);
+    }
+
+    #[test]
+    fn a_late_inner_answer_is_dropped() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        proxy.handle(Event::ToolCallAbandoned { run: 1 });
+        assert_eq!(child(&mut proxy, inner_answer(2, "late")), []);
+        assert_eq!(child(&mut proxy, inner_answer(99, "never asked")), []);
+    }
+
+    #[test]
+    fn a_client_cancel_stops_the_run_and_its_inner_call() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        let actions = cancel(&mut proxy, 10);
+        assert_eq!(actions.len(), 3, "{actions:?}");
+        assert_eq!(actions[0], Action::CancelRun { run: 1 });
+        assert_eq!(cancelled_at_child(&actions[1]), "mcp-sandbox:2");
+        assert_eq!(actions[2], answered(1, Err(Interrupted::Cancelled)));
+        assert_eq!(child(&mut proxy, inner_answer(2, "late")), []);
+        // A call that was on its way when the cancel came sends nothing.
+        assert_eq!(
+            tool_call(&mut proxy, 1, "echo"),
+            [answered(1, Err(Interrupted::Cancelled))]
+        );
+    }
+
+    #[test]
+    fn a_client_cancel_of_a_waiting_run_removes_it() {
+        let mut proxy = proxy();
+        initialize(&mut proxy);
+        client(&mut proxy, call(10, json!({"code": "a"})));
+        client(&mut proxy, call(11, json!({"code": "b"})));
+        assert_eq!(cancel(&mut proxy, 10), []);
+        assert_eq!(
+            child(&mut proxy, list_answer("mcp-sandbox:1", &["echo"])),
+            [start(2, "b")]
+        );
+    }
+
+    #[test]
+    fn a_cancel_for_another_request_passes_through() {
+        let mut proxy = running(1);
+        let line = r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 77}}"#;
+        assert_eq!(
+            client(&mut proxy, line),
+            [Action::ToChild(line.to_string())]
+        );
+        // The id "10" is not the id 10.
+        let line = r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "10"}}"#;
+        assert_eq!(
+            client(&mut proxy, line),
+            [Action::ToChild(line.to_string())]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_gets_no_reply_but_a_log_record() {
+        let mut proxy = running(1);
+        cancel(&mut proxy, 10);
+        let report = report(Outcome::Cancelled);
+        assert_eq!(
+            done(&mut proxy, 1, &report),
+            [logged(1, "return 1;", &report)]
+        );
+    }
+
+    #[test]
+    fn the_reply_holds_the_value_and_the_console() {
+        let mut proxy = running(2);
+        let mut ok = report(Outcome::Ok);
+        let actions = done(&mut proxy, 1, &ok);
+        assert!(actions.contains(&logged(1, "return 1;", &ok)));
+        let answer = reply(&actions);
+        assert_eq!(answer["id"], 10);
+        assert_eq!(texts(&answer), ["{\"a\":1}"]);
+        assert_ne!(answer["result"]["isError"], true);
+
+        ok.console = "one\ntwo\n".to_string();
+        let answer = reply(&done(&mut proxy, 2, &ok));
+        assert_eq!(texts(&answer), ["{\"a\":1}", "console:\none\ntwo\n"]);
+    }
+
+    #[test]
+    fn the_reply_for_a_script_error_names_it_and_its_position() {
+        let mut proxy = running(2);
+        let mut failed = report(Outcome::ScriptError);
+        failed.console = "before\n".to_string();
+        failed.error = Some(ScriptError {
+            name: "TypeError".to_string(),
+            message: "boom".to_string(),
+            line: Some(3),
+            column: Some(7),
+        });
+        let answer = reply(&done(&mut proxy, 1, &failed));
+        assert_eq!(answer["result"]["isError"], true);
+        assert_eq!(
+            texts(&answer),
+            ["TypeError: boom (line 3, column 7)", "console:\nbefore\n"]
+        );
+
+        failed.console.clear();
+        failed.error = Some(ScriptError {
+            name: "NeverSettled".to_string(),
+            message: "waits".to_string(),
+            line: None,
+            column: None,
+        });
+        let answer = reply(&done(&mut proxy, 2, &failed));
+        assert_eq!(texts(&answer), ["NeverSettled: waits"]);
+    }
+
+    #[test]
+    fn the_reply_for_a_limit_names_the_limit() {
+        let mut proxy = running(4);
+        let mut limit = report(Outcome::LimitCompute);
+        limit.console = "x\n".to_string();
+        let answer = reply(&done(&mut proxy, 1, &limit));
+        assert_eq!(answer["result"]["isError"], true);
+        assert_eq!(
+            texts(&answer),
+            ["The run stopped: limit_compute.", "console:\nx\n"]
+        );
+        let answer = reply(&done(&mut proxy, 2, &report(Outcome::LimitMemory)));
+        assert_eq!(texts(&answer), ["The run stopped: limit_memory."]);
+        let answer = reply(&done(&mut proxy, 3, &report(Outcome::InternalError)));
+        assert_eq!(answer["result"]["isError"], true);
+        assert_eq!(texts(&answer), ["The sandbox failed to run the script."]);
+    }
+
+    #[test]
+    fn child_exit_ends_runs_and_answers_open_calls() {
+        let mut proxy = ready("[limits]\nmax_concurrent_runs = 1", &["echo"]);
+        client(&mut proxy, call(10, json!({"code": "a"})));
+        client(&mut proxy, call(11, json!({"code": "b"})));
+        tool_call(&mut proxy, 1, "echo");
+        let actions = proxy.handle(Event::ChildClosed);
+        assert!(
+            actions.contains(&Action::CancelRun { run: 1 }),
+            "{actions:?}"
+        );
+        assert!(
+            actions.contains(&answered(1, Err(Interrupted::Cancelled))),
+            "{actions:?}"
+        );
+        let mut errors: Vec<(u64, i64)> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ToClient(line) => {
+                    let value: Value = serde_json::from_str(line).unwrap();
+                    Some((
+                        value["id"].as_u64().unwrap(),
+                        value["error"]["code"].as_i64().unwrap(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        errors.sort();
+        assert_eq!(errors, [(10, -32000), (11, -32000)]);
+        // Nothing goes to a child that is gone, and nothing starts.
+        assert!(!actions.iter().any(|a| matches!(a, Action::ToChild(_))));
+        let report = report(Outcome::Cancelled);
+        assert_eq!(done(&mut proxy, 1, &report), [logged(1, "a", &report)]);
+    }
+
+    #[test]
+    fn child_exit_answers_a_listing_that_waits() {
+        for toml in ["", "[tools]\nhide_others = true"] {
+            let mut proxy = proxy_with(toml);
+            initialize(&mut proxy);
+            client(&mut proxy, client_list(5));
+            if toml.is_empty() {
+                child(&mut proxy, list_answer(5, &["echo"]));
+            }
+            let answer = reply(&proxy.handle(Event::ChildClosed));
+            assert_eq!(answer["id"], 5);
+            assert_eq!(answer["error"]["code"], -32000);
+        }
+    }
+
+    #[test]
+    fn a_client_that_leaves_ends_its_runs() {
+        let mut proxy = ready("[limits]\nmax_concurrent_runs = 1", &["echo"]);
+        client(&mut proxy, call(10, json!({"code": "a"})));
+        client(&mut proxy, call(11, json!({"code": "b"})));
+        tool_call(&mut proxy, 1, "echo");
+        let actions = proxy.handle(Event::ClientClosed);
+        assert_eq!(actions[0], Action::CancelRun { run: 1 });
+        assert!(actions.contains(&answered(1, Err(Interrupted::Cancelled))));
+        // The waiting run does not start, and nobody gets a reply.
+        let report = report(Outcome::Cancelled);
+        assert_eq!(done(&mut proxy, 1, &report), [logged(1, "a", &report)]);
     }
 }
