@@ -33,7 +33,7 @@ pub enum ResultCheck {
     Clean,
     /// The result was changed in place. It now holds markers.
     Redacted(Vec<FindingSummary>),
-    /// The result must not reach the client.
+    /// The result must not reach the client. It holds markers now, like a redacted one.
     Blocked(Vec<FindingSummary>),
 }
 
@@ -118,8 +118,8 @@ impl Scanners {
         let Some((scanner, action)) = &self.results else {
             return ResultCheck::Clean;
         };
-        let mut redacted = result.clone();
-        let findings = scanner.redact_json(&mut redacted, &RESULT_SKIP);
+        // In place, with no copy: a result can be megabytes, and a clean one stays as it is.
+        let findings = scanner.redact_json(result, &RESULT_SKIP);
         if findings.is_empty() {
             return ResultCheck::Clean;
         }
@@ -127,7 +127,6 @@ impl Scanners {
         if *action == ScanAction::Block {
             return ResultCheck::Blocked(summary);
         }
-        *result = redacted;
         ResultCheck::Redacted(summary)
     }
 }

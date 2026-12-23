@@ -26,7 +26,7 @@ use crate::message::{
     cancelled_notification, result_reply, rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
-use crate::scan::{ArgumentCheck, Scanners};
+use crate::scan::{ArgumentCheck, ResultCheck, Scanners, result_block_reason};
 
 /// Something that happened outside the core.
 #[derive(Debug)]
@@ -360,7 +360,7 @@ impl Core {
         };
         vec![
             Action::ToServer(line),
-            Action::Audit(self.record(&call, Outcome::Cancelled, None, now)),
+            Action::Audit(self.record(&call, Outcome::Cancelled, None, Vec::new(), now)),
         ]
     }
 
@@ -418,22 +418,50 @@ impl Core {
             .calls
             .remove(&number)
             .expect("every indexed call is stored");
+
+        // The scan reads a result, also one with `isError`. A JSON-RPC error has none.
+        let mut response = message.value;
+        let mut redacted = false;
+        let mut result_findings = Vec::new();
+        if let Some(result) = response.get_mut("result") {
+            match self.scanners.check_result(result) {
+                ResultCheck::Clean => {}
+                ResultCheck::Redacted(findings) => {
+                    redacted = true;
+                    result_findings = findings;
+                }
+                ResultCheck::Blocked(findings) => {
+                    let reason = result_block_reason(&findings);
+                    let text = format!("Blocked by gateway scan: {reason}");
+                    let record =
+                        self.record(&call, Outcome::ResultBlocked, Some(reason), findings, now);
+                    return vec![
+                        Action::ToClient(tool_error_reply(&call.client_id, &text)),
+                        Action::Audit(record),
+                    ];
+                }
+            }
+        }
+
         // Only a success is worth repeating. An error may be gone on the next call.
+        // The cache gets the result as the client gets it, so a hit needs no scan.
         if outcome == Outcome::Ok
             && let Some((key, ttl)) = &call.cache_slot
-            && let Some(result) = message.value.get("result")
+            && let Some(result) = response.get("result")
         {
             self.cache.put(key.clone(), result.clone(), *ttl, now);
         }
-        // A retried attempt carried a gateway id. The client gets its own id back.
-        let line = if call.server_id == call.client_id {
-            message.raw
+        // An untouched answer under the client's own id goes on byte for byte.
+        // A redacted one is written again. So is the answer to a retried
+        // attempt: it carried a gateway id, and the client gets its own id back.
+        let line = if redacted || call.server_id != call.client_id {
+            with_id(&response, &call.client_id)
         } else {
-            with_id(&message.value, &call.client_id)
+            message.raw
         };
         vec![
             Action::ToClient(line),
-            Action::Audit(self.record(&call, outcome, detail, now)),
+            Action::Audit(self.record(&call, outcome, detail, result_findings, now)),
         ]
     }
 
@@ -483,6 +511,7 @@ impl Core {
                 &call,
                 Outcome::ChildExited,
                 None,
+                Vec::new(),
                 now,
             )));
         }
@@ -523,6 +552,7 @@ impl Core {
             &call,
             Outcome::Timeout,
             None,
+            Vec::new(),
             now,
         )));
         actions
@@ -593,6 +623,7 @@ impl Core {
         call: &Call,
         outcome: Outcome,
         detail: Option<String>,
+        result_findings: Vec<FindingSummary>,
         now: Instant,
     ) -> AuditRecord {
         let timing = Timing {
@@ -605,7 +636,7 @@ impl Core {
             outcome,
             timing,
             detail,
-            Vec::new(),
+            result_findings,
         )
     }
 
@@ -2416,5 +2447,275 @@ mod tests {
         let mut core = core_with(BLOCK_ARGUMENTS);
         let (request, _) = echo_call(&mut core, json!({"to": "jane@example.com"}));
         assert!(sent_to_server(&request));
+    }
+
+    // ---- Scanning: tool results ----
+
+    const BLOCK_RESULTS: &str = "[scan.results]\naction = \"block\"";
+
+    fn result_line(id: Value, result: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+    }
+
+    /// Runs one `echo` call that the server answers with this line. Returns the actions of the answer.
+    fn answer_with(core: &mut Core, server_line: &str) -> Vec<Action> {
+        let now = Instant::now();
+        core.handle(Event::FromClient(call_line(1, "echo", json!({}))), now);
+        core.handle(Event::FromServer(server_line.to_string()), now)
+    }
+
+    /// The single line that went to the client.
+    fn to_client_line(actions: &[Action]) -> &str {
+        let lines: Vec<&String> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::ToClient(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "expected one ToClient in {actions:?}");
+        lines[0]
+    }
+
+    #[test]
+    fn clean_result_reaches_the_client_byte_for_byte() {
+        let mut core = core();
+        // Spacing and member order that the gateway's own serialization would not keep.
+        let line =
+            r#"{"result" : {"content":[{"text":"ok","type":"text"}]},  "id":1, "jsonrpc":"2.0"}"#;
+        let actions = answer_with(&mut core, line);
+        assert_eq!(to_client_line(&actions), line);
+        assert!(audits(&actions)[0].findings.is_empty());
+    }
+
+    #[test]
+    fn result_with_a_secret_gets_the_marker() {
+        let mut core = core();
+        let actions = answer_with(
+            &mut core,
+            &text_result_line(1, &format!("key: {}", token())),
+        );
+        assert_eq!(
+            to_client_json(&actions),
+            [json!({"jsonrpc": "2.0", "id": 1, "result": {"content":
+                [{"type": "text", "text": format!("key: {TOKEN_MARKER}")}]}})]
+        );
+        let record = audits(&actions)[0];
+        assert_eq!(record.outcome, Outcome::Ok);
+        assert_eq!(record.detail, None);
+        assert_eq!(record.findings, [found(Place::Result, "github_token", 1)]);
+    }
+
+    #[test]
+    fn argument_findings_come_before_result_findings() {
+        let mut core = core();
+        let now = Instant::now();
+        core.handle(
+            Event::FromClient(call_line(1, "echo", json!({"to": "jane@example.com"}))),
+            now,
+        );
+        let actions = core.handle(Event::FromServer(text_result_line(1, &token())), now);
+        assert_eq!(
+            audits(&actions)[0].findings,
+            [
+                found(Place::Arguments, "email", 1),
+                found(Place::Result, "github_token", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_error_result_is_redacted_too() {
+        let mut core = core();
+        let line = result_line(
+            json!(1),
+            json!({"isError": true, "content": [{"type": "text", "text": token()}]}),
+        );
+        let actions = answer_with(&mut core, &line);
+        let reply = &to_client_json(&actions)[0];
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], TOKEN_MARKER);
+        assert_eq!(audits(&actions)[0].outcome, Outcome::ToolError);
+    }
+
+    #[test]
+    fn redaction_keeps_numbers_digit_for_digit() {
+        let mut core = core();
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[],"structuredContent":{{"n":1.50,"big":12345678901234567890123456789,"k":"{}"}}}}}}"#,
+            token()
+        );
+        let actions = answer_with(&mut core, &line);
+        let sent = to_client_line(&actions);
+        assert!(sent.contains(TOKEN_MARKER), "sent: {sent}");
+        assert!(sent.contains("1.50"), "sent: {sent}");
+        assert!(
+            sent.contains("12345678901234567890123456789"),
+            "sent: {sent}"
+        );
+    }
+
+    #[test]
+    fn secret_inside_serialized_json_text_is_redacted() {
+        let mut core = core();
+        let inner = json!({"key": token(), "n": 1}).to_string();
+        let actions = answer_with(&mut core, &text_result_line(1, &inner));
+        let sent = to_client_line(&actions);
+        assert!(!sent.contains(&token()), "sent: {sent}");
+        let reply = &to_client_json(&actions)[0];
+        // The inner document is still valid JSON, with the marker as the value.
+        let text: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, json!({"key": TOKEN_MARKER, "n": 1}));
+    }
+
+    #[test]
+    fn base64_payloads_pass_untouched() {
+        let mut core = core();
+        let line = result_line(
+            json!(1),
+            json!({"content": [{"type": "image", "data": token(), "mimeType": "image/png"},
+                {"type": "resource", "resource": {"uri": "file:///a.bin", "blob": token()}}]}),
+        );
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(to_client_line(&actions), line);
+        assert!(audits(&actions)[0].findings.is_empty());
+    }
+
+    #[test]
+    fn structured_content_data_is_scanned() {
+        let mut core = core();
+        let line = result_line(
+            json!(1),
+            json!({"content": [], "structuredContent": {"data": token()}}),
+        );
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(
+            to_client_json(&actions)[0]["result"]["structuredContent"]["data"],
+            TOKEN_MARKER
+        );
+    }
+
+    #[test]
+    fn block_replaces_the_result() {
+        let mut core = core_with(BLOCK_RESULTS);
+        let actions = answer_with(&mut core, &text_result_line(1, &token()));
+        let reason = "the tool result holds sensitive data (rules: github_token)";
+        assert_eq!(
+            to_client_json(&actions),
+            [
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                "content": [{"type": "text", "text": format!("Blocked by gateway scan: {reason}")}]}})
+            ]
+        );
+        let record = audits(&actions)[0];
+        assert_eq!(record.outcome, Outcome::ResultBlocked);
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.detail, Some(reason.to_string()));
+        assert_eq!(record.findings, [found(Place::Result, "github_token", 1)]);
+    }
+
+    #[test]
+    fn block_lets_a_clean_result_through() {
+        let mut core = core_with(BLOCK_RESULTS);
+        let line = text_result_line(1, "ok");
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(to_client_line(&actions), line);
+        assert_eq!(audits(&actions)[0].outcome, Outcome::Ok);
+    }
+
+    #[test]
+    fn blocked_result_is_not_cached() {
+        let mut core = core_with(&format!("{BLOCK_RESULTS}\n{CACHE}"));
+        let t0 = Instant::now();
+        let first = counter_call(&mut core, 1, json!({}), &token(), t0);
+        assert!(sent_to_server(&first));
+        let second = counter_call(&mut core, 2, json!({}), &token(), t0 + ms(500));
+        assert!(sent_to_server(&second));
+    }
+
+    #[test]
+    fn cache_serves_the_redacted_result() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        counter_call(&mut core, 1, json!({}), &token(), t0);
+        let second = counter_call(&mut core, 2, json!({}), "unused", t0 + ms(500));
+        assert!(!sent_to_server(&second));
+        assert_eq!(
+            to_client_json(&second),
+            [json!({"jsonrpc": "2.0", "id": 2,
+                "result": {"content": [{"type": "text", "text": TOKEN_MARKER}]}})]
+        );
+        let record = audits(&second)[0];
+        assert_eq!(record.outcome, Outcome::CacheHit);
+        assert!(record.findings.is_empty());
+    }
+
+    #[test]
+    fn redacted_answer_to_a_retry_carries_the_client_id() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(RETRY, t0);
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(200));
+        let line = json!({"jsonrpc": "2.0", "id": "gw-1-2",
+            "result": {"content": [{"type": "text", "text": token()}]}})
+        .to_string();
+        let actions = core.handle(Event::FromServer(line), t0 + ms(210));
+        assert_eq!(
+            to_client_json(&actions),
+            [json!({"jsonrpc": "2.0", "id": 6,
+                "result": {"content": [{"type": "text", "text": TOKEN_MARKER}]}})]
+        );
+        let record = audits(&actions)[0];
+        assert_eq!(record.attempts, 2);
+        assert_eq!(record.findings, [found(Place::Result, "github_token", 1)]);
+    }
+
+    #[test]
+    fn blocked_answer_to_a_retry_carries_the_client_id() {
+        let t0 = Instant::now();
+        let mut core = core_waiting_for_retry(&format!("{RETRY}\n{BLOCK_RESULTS}"), t0);
+        core.handle(Event::RetryDue { call: 1 }, t0 + ms(200));
+        let line = json!({"jsonrpc": "2.0", "id": "gw-1-2",
+            "result": {"content": [{"type": "text", "text": token()}]}})
+        .to_string();
+        let actions = core.handle(Event::FromServer(line), t0 + ms(210));
+        let reply = &to_client_json(&actions)[0];
+        assert_eq!(reply["id"], 6);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(audits(&actions)[0].outcome, Outcome::ResultBlocked);
+    }
+
+    #[test]
+    fn results_off_forwards_the_server_line() {
+        let mut core = core_with("[scan.results]\naction = \"off\"");
+        let line = text_result_line(1, &token());
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(to_client_line(&actions), line);
+        assert!(audits(&actions)[0].findings.is_empty());
+    }
+
+    #[test]
+    fn rpc_error_is_not_scanned() {
+        let mut core = core_with(BLOCK_RESULTS);
+        let line = error_line(json!(1), &format!("boom {}", token()));
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(to_client_line(&actions), line);
+        assert_eq!(audits(&actions)[0].outcome, Outcome::RpcError);
+    }
+
+    #[test]
+    fn untracked_responses_are_not_scanned() {
+        let mut core = core_with(BLOCK_RESULTS);
+        let now = Instant::now();
+        let request = json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+            "params": {"uri": "file:///a"}})
+        .to_string();
+        core.handle(Event::FromClient(request), now);
+        let line = result_line(
+            json!(3),
+            json!({"contents": [{"uri": "file:///a", "text": token()}]}),
+        );
+        let actions = core.handle(Event::FromServer(line.clone()), now);
+        assert_eq!(actions, [Action::ToClient(line)]);
     }
 }

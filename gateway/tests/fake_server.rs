@@ -35,9 +35,19 @@ async fn lists_its_tools() {
             "counter",
             "crash",
             "emit_batch",
-            "noise"
+            "noise",
+            "raw"
         ]
     );
+}
+
+#[tokio::test]
+async fn raw_returns_its_result_argument() {
+    let mut server = Session::fake_server().await;
+    let result = json!({"content": [{"type": "image", "data": "aGk=", "mimeType": "image/png"}],
+        "structuredContent": {"n": 1}});
+    let response = server.call(1, "raw", json!({"result": result})).await;
+    assert_eq!(response["result"], result);
 }
 
 #[tokio::test]

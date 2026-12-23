@@ -282,6 +282,7 @@ All four agents catch denials with `isPolicyDeniedError(err)` (the canonical pat
 The gateway is a Rust proxy that sits between an MCP client and an MCP server, on stdio. The SDK governs the calls an agent makes in its own code. The gateway governs the tools an agent reaches over the Model Context Protocol, with no change to the agent or the server.
 
 - **Audit.** Each `tools/call` adds one JSON line to an audit log: tool, arguments, outcome, duration, attempts.
+- **Scanning.** The gateway uses the scanner below. Secrets and personal data never enter the audit log. A secret in a tool result becomes a marker before the model reads it. Tool arguments can be redacted or blocked too.
 - **Policy.** Allow and deny lists by tool name pattern, and argument rules by field and regex. A blocked call never reaches the server. Blocked tools are also removed from `tools/list` results.
 - **Timeouts, retries, and cache.** Each is set per tool in `gateway.toml`. Retries and the cache apply only to tools that the config marks as safe.
 - **Clean shutdown.** The gateway stops the server and every process it started. Calls in flight get an error and an audit record.
@@ -451,7 +452,7 @@ AgentOS/
 │                               #   crates are outside the npm workspaces
 ├── gateway/                    # MCP gateway (Rust)
 │   ├── src/                    # proxy.rs (rules, no I/O), runtime.rs (process,
-│   │                           #   pipes, timers), policy, cache, audit, config
+│   │                           #   pipes, timers), policy, cache, audit, scan, config
 │   ├── tests/                  # End-to-end tests against a fake MCP server
 │   └── docs/                   # Design spec and implementation plan
 ├── scanner/                    # Secret and PII scanner (Rust): library and CLI
@@ -528,7 +529,7 @@ curl -X POST http://localhost:8080/DAGWorkflowEngine/wf-demo-001/run/send \
 - Showcase agents and mock data seeder
 - Durable workflow engine on Restate — DAG validation, topological parallel execution, joins, conditional branching, six node types, durable approval gates, and persisted executions
 - LangSmith fanout bridge in the SDK with isolated buffer/breaker, redaction, and dashboard deep-links
-- MCP gateway in Rust: stdio proxy with an audit log, allow and deny policy, per-tool timeouts, retries, and a result cache
+- MCP gateway in Rust: stdio proxy with an audit log, allow and deny policy, per-tool timeouts, retries, a result cache, and secret scanning of arguments and results
 - Secret and PII scanner in Rust: a library and CLI that replace secrets and personal data in text and JSON with markers
 
 **Planned**

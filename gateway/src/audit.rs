@@ -77,6 +77,8 @@ pub enum Outcome {
     DroppedNoId,
     /// The server answered after the gateway had given up on the call.
     LateResponse,
+    /// The scan found sensitive data in the tool result, and the config says to block it.
+    ResultBlocked,
 }
 
 /// The sending side of the audit log. Cheap to clone.
@@ -309,6 +311,7 @@ mod tests {
             Outcome::ChildExited,
             Outcome::DroppedNoId,
             Outcome::LateResponse,
+            Outcome::ResultBlocked,
         ]
         .iter()
         .map(|outcome| {
@@ -331,7 +334,8 @@ mod tests {
                 "cancelled",
                 "child_exited",
                 "dropped_no_id",
-                "late_response"
+                "late_response",
+                "result_blocked"
             ]
         );
     }

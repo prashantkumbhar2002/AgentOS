@@ -323,7 +323,7 @@ async fn hides_denied_tool_in_list() {
     let names = tool_names(&list);
     assert!(!names.contains(&"crash"), "names: {names:?}");
     assert!(names.contains(&"echo"), "names: {names:?}");
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 9);
 }
 
 #[tokio::test]
@@ -620,4 +620,70 @@ async fn sends_redacted_arguments_to_the_server() {
     // The server echoes what it received.
     let echo = gateway.call(1, "echo", json!({"text": token()})).await;
     assert_eq!(text_of(&echo), "[REDACTED:github_token]");
+}
+
+#[tokio::test]
+async fn replaces_a_secret_in_a_tool_result() {
+    let mut gateway = Session::gateway("").await;
+    let echo = gateway.call(1, "echo", json!({"text": token()})).await;
+    assert_eq!(echo["id"], 1);
+    assert_eq!(text_of(&echo), "[REDACTED:github_token]");
+    let finished = gateway.finish().await;
+
+    let record = &finished.audit[0];
+    assert_eq!(record["outcome"], "ok");
+    assert_eq!(
+        record["findings"],
+        json!([{"where": "arguments", "rule": "github_token", "count": 1},
+            {"where": "result", "rule": "github_token", "count": 1}])
+    );
+    assert!(!finished.audit_text.contains(&token()));
+}
+
+#[tokio::test]
+async fn blocks_a_tool_result_when_configured() {
+    let mut gateway = Session::gateway("[scan.results]\naction = \"block\"").await;
+    let blocked = gateway.call(1, "echo", json!({"text": token()})).await;
+    assert_eq!(blocked["result"]["isError"], true);
+    assert_eq!(
+        text_of(&blocked),
+        "Blocked by gateway scan: the tool result holds sensitive data (rules: github_token)"
+    );
+    let clean = gateway.call(2, "echo", json!({"text": "hi"})).await;
+    assert_eq!(text_of(&clean), "hi");
+    let finished = gateway.finish().await;
+    assert_eq!(outcomes(&finished.audit), ["result_blocked", "ok"]);
+    assert!(!finished.audit_text.contains(&token()));
+}
+
+#[tokio::test]
+async fn leaves_image_data_alone() {
+    let mut gateway = Session::gateway("").await;
+    let result = json!({"content": [
+        {"type": "image", "data": token(), "mimeType": "image/png"},
+        {"type": "text", "text": token()}]});
+    let reply = gateway.call(1, "raw", json!({"result": result})).await;
+    // The image bytes are not text to scan. The text item next to them is.
+    assert_eq!(reply["result"]["content"][0]["data"], token());
+    assert_eq!(
+        reply["result"]["content"][1]["text"],
+        "[REDACTED:github_token]"
+    );
+}
+
+#[tokio::test]
+async fn redacts_a_large_result_in_time() {
+    let mut gateway = Session::gateway("").await;
+    let filler = "x ".repeat(1_250_000);
+    // The space after the token ends it. Without it, the "x" that follows reads as one more token character.
+    let text = format!("{filler}{} {filler}", token());
+    let marker = "[REDACTED:github_token]";
+
+    let started = Instant::now();
+    let reply = gateway.call(1, "echo", json!({"text": text})).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let received = text_of(&reply);
+    assert_eq!(received.len(), text.len() - token().len() + marker.len());
+    assert_eq!(received, format!("{filler}{marker} {filler}"));
 }

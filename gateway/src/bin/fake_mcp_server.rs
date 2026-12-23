@@ -12,7 +12,7 @@ use mcp_gateway::message::{Id, Kind, Message, result_reply, rpc_error_reply, too
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 10] = [
     "echo",
     "slow",
     "fail",
@@ -22,6 +22,7 @@ const TOOLS: [&str; 9] = [
     "crash",
     "emit_batch",
     "noise",
+    "raw",
 ];
 
 /// Call counts that outlive one request.
@@ -147,6 +148,8 @@ async fn call_tool(
             let _ = output.send("not json".to_string());
             text_result(id, "ok")
         }
+        // Answers with the `result` argument as the whole result, for results of any shape.
+        "raw" => result_reply(id, &arguments["result"]),
         _ => rpc_error_reply(Some(id), -32602, "unknown tool"),
     }
 }

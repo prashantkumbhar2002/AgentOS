@@ -3,6 +3,7 @@
 A stdio proxy between an MCP client and an MCP server.
 
 Every message passes through the gateway. It records each tool call, applies policy to it, and protects the client from slow or failing tools.
+It also scans each call for secrets and personal data: they stay out of the audit log and, by default, out of tool results.
 It acts only on `tools/call` and `tools/list`. All other messages pass through, so it works with any MCP server and any protocol version.
 
 ```
@@ -67,6 +68,7 @@ The log never holds a secret or personal data that the scanner finds. The value 
 | `child_exited` | The server exited before it answered. |
 | `late_response` | The server answered after a timeout or a cancel. The answer was dropped. |
 | `dropped_no_id` | A `tools/call` without a usable id. It was not forwarded. |
+| `result_blocked` | The scan found sensitive data in the tool result, and `scan.results` says `block`. `detail` names the rules. |
 
 `attempts` counts how often the call went to the server. It is 0 for `denied` and `cache_hit`.
 
@@ -103,6 +105,30 @@ Each of the targets below has its own rule groups: `secret`, `generic`, `pii`.
 
 - Policy runs first, on the arguments as the client sent them. The scan runs next, before the cache.
 - With `redact`, a retry sends the same redacted arguments, and the cache key is made from them.
+
+**Tool results**, on their way to the client. The default is `redact` with the `secret` group, so a key that a tool reads from a file or a log never reaches the model.
+
+| `action` | What happens to a result with a finding |
+|---|---|
+| `off` | Nothing. Results are not scanned. |
+| `redact` | The client gets the result with markers in place of the findings. The audit outcome stays `ok` or `tool_error`. |
+| `block` | The client gets an `isError` result that names the rules. The audit outcome is `result_blocked`. |
+
+- Every string in the result is scanned: text items, `structuredContent`, and results with `isError`.
+- Two places are skipped, because they hold base64 payloads: `content[*].data` (images and audio) and `content[*].resource.blob`.
+- Only string content changes. Keys, numbers, and the shape of the result stay as they are.
+- A result with no finding reaches the client byte for byte. A redacted one is the gateway's own serialization.
+- The cache stores the result as the client got it. A blocked result is not cached.
+- `findings` in the audit record lists result findings with `"where": "result"`.
+
+A scan of 1 MB of text takes about 2 ms. The gateway runs on one thread, so a scan of a very large result delays other calls and timers for that long.
+
+### What is not scanned
+
+- Results of `resources/read` and `prompts/get`.
+- Notifications from the server, such as log and progress messages.
+- The message of a JSON-RPC error on its way to the client. The audit log redacts it in `detail`.
+- Secrets in encoded form, such as base64 text or an image.
 
 ## Timeouts, retries, and cache
 
@@ -161,6 +187,10 @@ groups = ["secret", "generic", "pii"]   # [] logs arguments as sent
 
 [scan.arguments]
 action = "off"                     # or "redact", "block"
+groups = ["secret"]
+
+[scan.results]
+action = "redact"                  # or "off", "block"
 groups = ["secret"]
 ```
 
