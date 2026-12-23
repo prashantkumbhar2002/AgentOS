@@ -1511,7 +1511,13 @@ dependencies = [
 name = "sandbox"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "scanner",
+ "serde",
  "serde_json",
+ "tempfile",
+ "toml",
  "wasmtime",
  "wasmtime-wasi",
 ]

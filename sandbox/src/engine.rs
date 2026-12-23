@@ -16,8 +16,9 @@ use crate::watch::{RunClock, Watch};
 /// How often the engine looks at the clock of a running script.
 const TICK: Duration = Duration::from_millis(10);
 
-/// The caps of one run. See the limits table in the README.
-#[derive(Debug, Clone, PartialEq)]
+/// The caps of one run: the `[limits]` table. See the limits table in the README.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub memory_mb: u64,
     pub compute_ms: u64,
@@ -94,6 +95,18 @@ pub struct ScriptError {
     pub message: String,
     pub line: Option<u32>,
     pub column: Option<u32>,
+}
+
+/// `TypeError: boom (line 3, column 7)`. The position is left out when there is none.
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.message)?;
+        match (self.line, self.column) {
+            (Some(line), Some(column)) => write!(f, " (line {line}, column {column})"),
+            (Some(line), None) => write!(f, " (line {line})"),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Why a tool call gave no value.
