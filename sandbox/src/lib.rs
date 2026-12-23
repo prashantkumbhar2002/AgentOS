@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stdout)]
 
+pub mod api;
 pub mod config;
 pub mod engine;
+pub mod tools;
 mod watch;
 
 pub use engine::{
