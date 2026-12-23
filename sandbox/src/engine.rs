@@ -255,6 +255,7 @@ struct Inner {
 struct RunState {
     wasi: WasiCtx,
     table: ResourceTable,
+    console: String,
 }
 
 impl WasiView for RunState {
@@ -278,7 +279,17 @@ impl bindings::ScriptRunnerImports for RunState {
         }))
     }
 
-    fn console(&mut self, _level: String, _text: String) -> wasmtime::Result<()> {
+    fn console(&mut self, level: String, text: String) -> wasmtime::Result<()> {
+        match level.as_str() {
+            "warn" | "error" | "debug" => {
+                self.console.push('[');
+                self.console.push_str(&level);
+                self.console.push_str("] ");
+            }
+            _ => {}
+        }
+        self.console.push_str(&text);
+        self.console.push('\n');
         Ok(())
     }
 }
@@ -318,6 +329,7 @@ impl Engine {
         let state = RunState {
             wasi: empty_wasi(),
             table: ResourceTable::new(),
+            console: String::new(),
         };
         let mut store = Store::new(&self.inner.engine, state);
         let result = bindings::ScriptRunner::instantiate(
@@ -343,6 +355,7 @@ impl Engine {
             }
             Err(_) => {}
         }
+        report.console = store.into_data().console;
         report.duration = started.elapsed();
         report
     }
