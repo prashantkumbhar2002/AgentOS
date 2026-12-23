@@ -38,6 +38,8 @@ pub struct Finished {
     pub stderr: String,
     /// The audit records, one JSON object per line of the audit file.
     pub audit: Vec<Value>,
+    /// The audit file as written. Empty when there is no file.
+    pub audit_text: String,
 }
 
 impl Session {
@@ -188,12 +190,13 @@ impl Session {
             .await
             .expect("stderr stayed open for 10 s after exit: a descendant process still runs")
             .unwrap();
-        let audit = read_audit(&self.dir.path().join(AUDIT_FILE));
+        let audit_path = self.dir.path().join(AUDIT_FILE);
         Finished {
             code: status.code(),
             stdout_rest,
             stderr,
-            audit,
+            audit: read_audit(&audit_path),
+            audit_text: std::fs::read_to_string(&audit_path).unwrap_or_default(),
         }
     }
 }

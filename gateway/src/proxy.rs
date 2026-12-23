@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::audit::{AuditRecord, Outcome};
+use crate::audit::{AuditRecord, FindingSummary, Outcome};
 use crate::cache::{Cache, cache_key};
 use crate::config::Config;
 use crate::message::{
@@ -26,6 +26,7 @@ use crate::message::{
     cancelled_notification, result_reply, rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
+use crate::scan::Scanners;
 
 /// Something that happened outside the core.
 #[derive(Debug)]
@@ -113,6 +114,7 @@ pub struct Core {
     /// name. A response that still arrives for one of them is dropped.
     abandoned: HashMap<Id, String>,
     cache: Cache,
+    scanners: Scanners,
 }
 
 impl Core {
@@ -126,6 +128,7 @@ impl Core {
             pending: HashMap::new(),
             abandoned: HashMap::new(),
             cache: Cache::default(),
+            scanners: Scanners::from_config(&config.scan)?,
         })
     }
 
@@ -230,14 +233,14 @@ impl Core {
             // The reply is a tool result, not a protocol error, so the model
             // reads the reason and can choose another way.
             let text = format!("Blocked by gateway policy: {reason}");
-            let record = AuditRecord {
+            let record = self.audit_record(
                 tool,
-                arguments: self.loggable(arguments),
-                outcome: Outcome::Denied,
-                duration_ms: 0,
-                attempts: 0,
-                detail: Some(reason),
-            };
+                Some(&arguments),
+                Outcome::Denied,
+                Timing::NOT_SENT,
+                Some(reason),
+                Vec::new(),
+            );
             return vec![
                 Action::ToClient(tool_error_reply(&client_id, &text)),
                 Action::Audit(record),
@@ -252,14 +255,14 @@ impl Core {
         if let Some((key, _)) = &cache_slot
             && let Some(result) = self.cache.get(key, now)
         {
-            let record = AuditRecord {
+            let record = self.audit_record(
                 tool,
-                arguments: self.loggable(arguments),
-                outcome: Outcome::CacheHit,
-                duration_ms: 0,
-                attempts: 0,
-                detail: None,
-            };
+                Some(&arguments),
+                Outcome::CacheHit,
+                Timing::NOT_SENT,
+                None,
+                Vec::new(),
+            );
             return vec![
                 Action::ToClient(result_reply(&client_id, &result)),
                 Action::Audit(record),
@@ -339,14 +342,14 @@ impl Core {
     /// checked and reported like other calls. The gateway refuses to forward it.
     fn drop_call_without_id(&self, message: &Message) -> Vec<Action> {
         let (tool, arguments) = message.tool_call().unwrap_or_default();
-        let record = AuditRecord {
+        let record = self.audit_record(
             tool,
-            arguments: self.loggable(arguments),
-            outcome: Outcome::DroppedNoId,
-            duration_ms: 0,
-            attempts: 0,
-            detail: None,
-        };
+            Some(&arguments),
+            Outcome::DroppedNoId,
+            Timing::NOT_SENT,
+            None,
+            Vec::new(),
+        );
         let warning = "dropped a tools/call message that has no usable id".to_string();
         vec![Action::Audit(record), Action::Warn(warning)]
     }
@@ -358,14 +361,15 @@ impl Core {
             return vec![Action::ToClient(message.raw)];
         };
         if let Some(tool) = self.abandoned.remove(id) {
-            let record = AuditRecord {
+            // The call has its own record, with its arguments. This one only notes the late answer.
+            let record = self.audit_record(
                 tool,
-                arguments: None,
-                outcome: Outcome::LateResponse,
-                duration_ms: 0,
-                attempts: 0,
-                detail: None,
-            };
+                None,
+                Outcome::LateResponse,
+                Timing::NOT_SENT,
+                None,
+                Vec::new(),
+            );
             return vec![Action::Audit(record)];
         }
         let Some(number) = self.call_by_server_id.remove(id) else {
@@ -557,6 +561,7 @@ impl Core {
 
     // ---- Audit helpers ----
 
+    /// The record of a call that went to the server.
     fn record(
         &self,
         call: &Call,
@@ -564,20 +569,67 @@ impl Core {
         detail: Option<String>,
         now: Instant,
     ) -> AuditRecord {
-        AuditRecord {
-            tool: call.tool.clone(),
-            arguments: self.loggable(call.arguments.clone()),
-            outcome,
+        let timing = Timing {
             duration_ms: now.duration_since(call.started).as_millis() as u64,
             attempts: call.attempt,
+        };
+        self.audit_record(
+            call.tool.clone(),
+            Some(&call.arguments),
+            outcome,
+            timing,
             detail,
-        }
+            Vec::new(),
+        )
     }
 
-    /// The arguments as they may appear in the audit log.
-    fn loggable(&self, arguments: Value) -> Option<Value> {
-        self.config.audit.log_arguments.then_some(arguments)
+    /// Builds every audit record, so no record can skip the audit scanner.
+    ///
+    /// `arguments` are the client's own. The record gets a redacted copy, or
+    /// none when the config turns argument logging off. The findings stay in
+    /// both cases: they name rules, never values.
+    fn audit_record(
+        &self,
+        tool: String,
+        arguments: Option<&Value>,
+        outcome: Outcome,
+        timing: Timing,
+        detail: Option<String>,
+        result_findings: Vec<FindingSummary>,
+    ) -> AuditRecord {
+        let (logged, mut findings) = match arguments {
+            Some(arguments) => {
+                let (logged, findings) = self.scanners.for_audit(arguments);
+                (Some(logged), findings)
+            }
+            None => (None, Vec::new()),
+        };
+        findings.extend(result_findings);
+        AuditRecord {
+            tool,
+            arguments: logged.filter(|_| self.config.audit.log_arguments),
+            outcome,
+            duration_ms: timing.duration_ms,
+            attempts: timing.attempts,
+            detail: detail.map(|text| self.scanners.audit_text(&text)),
+            findings,
+        }
     }
+}
+
+/// How long a call took and how often it went to the server.
+#[derive(Clone, Copy)]
+struct Timing {
+    duration_ms: u64,
+    attempts: u32,
+}
+
+impl Timing {
+    /// For a call that the gateway answered or dropped without the server.
+    const NOT_SENT: Timing = Timing {
+        duration_ms: 0,
+        attempts: 0,
+    };
 }
 
 /// Sends a client message on, in the form the gateway read it.
@@ -608,6 +660,7 @@ fn outcome_of(response: &Value) -> (Outcome, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{FindingSummary, Place};
     use serde_json::json;
 
     fn core() -> Core {
@@ -734,6 +787,7 @@ mod tests {
                     duration_ms: 40,
                     attempts: 1,
                     detail: None,
+                    findings: Vec::new(),
                 }),
             ]
         );
@@ -955,6 +1009,7 @@ mod tests {
                 duration_ms: 0,
                 attempts: 0,
                 detail: None,
+                findings: Vec::new(),
             }]
         );
         assert!(
@@ -1070,6 +1125,7 @@ mod tests {
                 duration_ms: 0,
                 attempts: 0,
                 detail: Some(reason.into()),
+                findings: Vec::new(),
             }]
         );
     }
@@ -1295,6 +1351,7 @@ mod tests {
                 duration_ms: 50,
                 attempts: 1,
                 detail: None,
+                findings: Vec::new(),
             }]
         );
     }
@@ -1321,6 +1378,7 @@ mod tests {
                 duration_ms: 0,
                 attempts: 0,
                 detail: None,
+                findings: Vec::new(),
             })]
         );
         // The id is forgotten after one late response.
@@ -1421,6 +1479,7 @@ mod tests {
                     duration_ms: 20,
                     attempts: 1,
                     detail: None,
+                    findings: Vec::new(),
                 }),
             ]
         );
@@ -1569,6 +1628,7 @@ mod tests {
                 duration_ms: 210,
                 attempts: 2,
                 detail: None,
+                findings: Vec::new(),
             }]
         );
     }
@@ -1883,6 +1943,7 @@ mod tests {
                 duration_ms: 0,
                 attempts: 0,
                 detail: None,
+                findings: Vec::new(),
             }]
         );
     }
@@ -1984,5 +2045,186 @@ mod tests {
         let now = Instant::now();
         assert_eq!(core.handle(Event::ClientClosed, now), []);
         assert_eq!(core.handle(Event::Shutdown, now), []);
+    }
+
+    // ---- Scanning: the audit log ----
+
+    /// Token-shaped, and put together at run time.
+    fn token() -> String {
+        format!("ghp_{}", "A".repeat(36))
+    }
+
+    const TOKEN_MARKER: &str = "[REDACTED:github_token]";
+
+    fn found(place: Place, rule: &str, count: u32) -> FindingSummary {
+        FindingSummary {
+            place,
+            rule: rule.to_string(),
+            count,
+        }
+    }
+
+    /// Runs one `echo` call that the server answers with "ok". Returns the
+    /// actions of the request and the actions of the answer.
+    fn echo_call(core: &mut Core, arguments: Value) -> (Vec<Action>, Vec<Action>) {
+        let now = Instant::now();
+        let request = core.handle(Event::FromClient(call_line(1, "echo", arguments)), now);
+        let answer = core.handle(Event::FromServer(text_result_line(1, "ok")), now);
+        (request, answer)
+    }
+
+    #[test]
+    fn audit_hides_a_secret_in_arguments() {
+        let mut core = core();
+        let (request, answer) = echo_call(&mut core, json!({"text": token()}));
+        let record = audits(&answer)[0];
+        assert_eq!(record.arguments, Some(json!({"text": TOKEN_MARKER})));
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+        // The audit scanner changes the log only. The server gets the call as it came.
+        assert_eq!(
+            to_server_json(&request)["params"]["arguments"]["text"],
+            token()
+        );
+    }
+
+    #[test]
+    fn audit_hides_personal_data_by_default() {
+        let mut core = core();
+        let (_, answer) = echo_call(&mut core, json!({"to": "jane@example.com"}));
+        let record = audits(&answer)[0];
+        assert_eq!(record.arguments, Some(json!({"to": "[REDACTED:email]"})));
+        assert_eq!(record.findings, [found(Place::Arguments, "email", 1)]);
+    }
+
+    #[test]
+    fn findings_stay_when_arguments_are_not_logged() {
+        let mut core = core_with("[audit]\nlog_arguments = false");
+        let (_, answer) = echo_call(&mut core, json!({"text": token()}));
+        let record = audits(&answer)[0];
+        assert_eq!(record.arguments, None);
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+    }
+
+    #[test]
+    fn empty_audit_groups_log_arguments_as_sent() {
+        let mut core = core_with("[scan.audit]\ngroups = []");
+        let (_, answer) = echo_call(&mut core, json!({"text": token()}));
+        let record = audits(&answer)[0];
+        assert_eq!(record.arguments, Some(json!({"text": token()})));
+        assert!(record.findings.is_empty());
+    }
+
+    #[test]
+    fn denied_record_has_findings() {
+        let mut core = core_with("[policy]\ndeny = [\"echo\"]");
+        let (request, _) = echo_call(&mut core, json!({"text": token()}));
+        let record = audits(&request)[0];
+        assert_eq!(record.outcome, Outcome::Denied);
+        assert_eq!(record.arguments, Some(json!({"text": TOKEN_MARKER})));
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+    }
+
+    #[test]
+    fn dropped_call_record_is_redacted() {
+        let mut core = core();
+        let line = json!({"jsonrpc": "2.0", "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": token()}}})
+        .to_string();
+        let actions = core.handle(Event::FromClient(line), Instant::now());
+        let record = audits(&actions)[0];
+        assert_eq!(record.outcome, Outcome::DroppedNoId);
+        assert_eq!(record.arguments, Some(json!({"text": TOKEN_MARKER})));
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+    }
+
+    #[test]
+    fn cache_hit_record_is_redacted() {
+        let mut core = core_with(CACHE);
+        let t0 = Instant::now();
+        counter_call(&mut core, 1, json!({"key": token()}), "1", t0);
+        let second = counter_call(&mut core, 2, json!({"key": token()}), "2", t0 + ms(500));
+        let record = audits(&second)[0];
+        assert_eq!(record.outcome, Outcome::CacheHit);
+        assert_eq!(record.arguments, Some(json!({"key": TOKEN_MARKER})));
+        assert_eq!(
+            record.findings,
+            [found(Place::Arguments, "github_token", 1)]
+        );
+    }
+
+    #[test]
+    fn records_of_calls_that_end_without_an_answer_are_redacted() {
+        // A timeout, a client cancel, and a server exit each build their record
+        // from the stored call.
+        let t0 = Instant::now();
+        let slow = |core: &mut Core| {
+            core.handle(
+                Event::FromClient(call_line(7, "slow", json!({"text": token()}))),
+                t0,
+            );
+        };
+        let mut core = core_with(SLOW_TIMEOUT);
+        slow(&mut core);
+        let timed_out = core.handle(
+            Event::Timeout {
+                call: 1,
+                attempt: 1,
+            },
+            t0 + ms(50),
+        );
+        let mut core = core_with(SLOW_TIMEOUT);
+        slow(&mut core);
+        let cancelled = core.handle(Event::FromClient(cancel_line(7)), t0);
+        let mut core = core_with(SLOW_TIMEOUT);
+        slow(&mut core);
+        let exited = core.handle(Event::ServerClosed, t0);
+
+        for (actions, outcome) in [
+            (timed_out, Outcome::Timeout),
+            (cancelled, Outcome::Cancelled),
+            (exited, Outcome::ChildExited),
+        ] {
+            let record = audits(&actions)[0];
+            assert_eq!(record.outcome, outcome);
+            assert_eq!(record.arguments, Some(json!({"text": TOKEN_MARKER})));
+            assert_eq!(
+                record.findings,
+                [found(Place::Arguments, "github_token", 1)]
+            );
+        }
+    }
+
+    #[test]
+    fn detail_is_redacted_but_the_client_gets_the_server_line() {
+        let mut core = core();
+        let now = Instant::now();
+        core.handle(Event::FromClient(call_line(1, "fail", json!({}))), now);
+        let server_line = error_line(json!(1), &format!("boom {}", token()));
+        let actions = core.handle(Event::FromServer(server_line.clone()), now);
+        assert_eq!(actions[0], Action::ToClient(server_line));
+        let record = audits(&actions)[0];
+        assert_eq!(record.outcome, Outcome::RpcError);
+        assert_eq!(record.detail, Some(format!("boom {TOKEN_MARKER}")));
+        // A finding in `detail` is not a finding in the arguments or the result.
+        assert!(record.findings.is_empty());
+    }
+
+    #[test]
+    fn new_fails_on_a_bad_scan_section() {
+        let config = Config::from_toml("[scan]\ndisable = [\"nope\"]").unwrap();
+        let error = Core::new(&config).err().expect("new must fail");
+        assert!(format!("{error:#}").contains("nope"), "{error:#}");
     }
 }

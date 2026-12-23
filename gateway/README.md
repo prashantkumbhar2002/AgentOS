@@ -44,6 +44,17 @@ With a config file, the log is written next to it. Without one, it is written to
 The gateway does not start if it cannot open the audit file.
 Tool calls never wait for the log. If the log cannot keep up, records are dropped and counted on stderr.
 
+The log never holds a secret or personal data that the scanner finds. The value becomes a marker, and `findings` counts the matches per rule:
+
+```json
+{"ts":"2026-12-23T10:15:31.007Z","tool":"send_mail","arguments":{"to":"[REDACTED:email]","token":"[REDACTED:github_token]"},"outcome":"ok","duration_ms":48,"attempts":1,"findings":[{"where":"arguments","rule":"email","count":1},{"where":"arguments","rule":"github_token","count":1}]}
+```
+
+- This changes the log only. The server gets the arguments as the client sent them.
+- `detail` is redacted in the same way.
+- `findings` is left out when there are none.
+- With `log_arguments = false`, the arguments are left out and `findings` stays.
+
 | Outcome | Meaning |
 |---|---|
 | `ok` | The tool answered. |
@@ -153,6 +164,7 @@ The integration tests run the gateway in front of `fake-mcp-server`, a test fixt
 | `src/policy.rs` | Allow and deny decisions |
 | `src/cache.rs` | Result cache |
 | `src/audit.rs` | Audit records and the writer task |
+| `src/scan.rs` | The scan targets: audit log, tool arguments, tool results |
 | `src/config.rs` | `gateway.toml` schema and defaults |
 | `src/message.rs` | JSON-RPC message classification and builders |
 | `src/framing.rs` | One JSON message per line |

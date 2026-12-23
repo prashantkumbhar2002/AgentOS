@@ -34,6 +34,9 @@ pub struct AuditRecord {
     /// The denial reason or the error message, when there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// What the scanner found in the call. Present also when the arguments are not logged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<FindingSummary>,
 }
 
 /// How often one scan rule matched in one part of a call. It never holds a matched value.
@@ -163,6 +166,7 @@ mod tests {
             duration_ms: 12,
             attempts: 1,
             detail: None,
+            findings: Vec::new(),
         }
     }
 
@@ -260,6 +264,36 @@ mod tests {
         handle.record(record("b"));
         handle.record(record("c"));
         assert_eq!(handle.dropped(), 2);
+    }
+
+    #[test]
+    fn record_without_findings_has_no_findings_key() {
+        let value = serde_json::to_value(record("echo")).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("findings"));
+    }
+
+    #[test]
+    fn findings_serialize_with_where() {
+        let record = AuditRecord {
+            findings: vec![
+                FindingSummary {
+                    place: Place::Arguments,
+                    rule: "email".into(),
+                    count: 2,
+                },
+                FindingSummary {
+                    place: Place::Result,
+                    rule: "jwt".into(),
+                    count: 1,
+                },
+            ],
+            ..record("echo")
+        };
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["findings"],
+            json!([{"where": "arguments", "rule": "email", "count": 2},
+                {"where": "result", "rule": "jwt", "count": 1}])
+        );
     }
 
     #[test]

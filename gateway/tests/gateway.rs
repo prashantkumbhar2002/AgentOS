@@ -568,3 +568,30 @@ async fn refuses_a_client_line_it_cannot_read() {
     assert_eq!(refusal["error"]["code"], -32700);
     assert_eq!(gateway.recv().await["id"], 2);
 }
+
+// ---- Scanning ----
+
+/// Token-shaped, and put together at run time.
+fn token() -> String {
+    format!("ghp_{}", "A".repeat(36))
+}
+
+#[tokio::test]
+async fn audit_file_never_holds_a_secret_from_arguments() {
+    let mut gateway = Session::gateway("[scan.results]\naction = \"off\"").await;
+    let echo = gateway.call(1, "echo", json!({"text": token()})).await;
+    // The call itself is untouched: the server got the token and sent it back.
+    assert_eq!(text_of(&echo), token());
+    let finished = gateway.finish().await;
+
+    let record = &finished.audit[0];
+    assert_eq!(
+        record["arguments"],
+        json!({"text": "[REDACTED:github_token]"})
+    );
+    assert_eq!(
+        record["findings"],
+        json!([{"where": "arguments", "rule": "github_token", "count": 1}])
+    );
+    assert!(!finished.audit_text.contains(&token()));
+}
