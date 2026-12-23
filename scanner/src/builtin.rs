@@ -23,8 +23,6 @@ macro_rules! secret_name {
 }
 
 /// The same names, for the JSON key check.
-// JSON redaction (the next commits) is the first reader.
-#[allow(dead_code)]
 pub(crate) const SECRET_NAME: &str = secret_name!();
 
 const fn secret(id: &'static str, pattern: &'static str, check: Option<Check>) -> RuleSpec {

@@ -7,12 +7,14 @@ mod builtin;
 mod check;
 mod config;
 mod error;
+mod json;
 mod scanner;
 
 use serde::{Deserialize, Serialize};
 
 pub use config::{CustomRule, ScanConfig};
 pub use error::Error;
+pub use json::JsonFinding;
 pub use scanner::{Redacted, Scanner};
 
 /// What kind of data a rule finds.

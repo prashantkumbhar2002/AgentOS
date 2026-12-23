@@ -5,12 +5,16 @@ use std::collections::HashSet;
 
 use regex::{Regex, RegexSet};
 
-use crate::builtin::BUILTIN;
+use crate::builtin::{BUILTIN, SECRET_NAME};
 use crate::check::Check;
 use crate::{CustomRule, Error, Finding, Group, ScanConfig, marker};
 
 /// Matches a marker that an earlier pass left in the text.
 const MARKER_PATTERN: &str = r"\[REDACTED:[a-z][a-z0-9_]*\]";
+
+/// The id of the rule that judges a JSON value by the name of its key.
+/// It has no pattern of its own, so it lives outside the rule table.
+pub(crate) const KEY_NAME_RULE: &str = "generic_key_name";
 
 /// The name of the capture group that limits the redacted part of a match.
 const SECRET_GROUP: &str = "secret";
@@ -38,9 +42,11 @@ pub struct Scanner {
     set: RegexSet,
     marker: Regex,
     allow: HashSet<String>,
-    // JSON redaction (the next commits) is the first reader.
-    #[allow(dead_code)]
     groups: Vec<Group>,
+    /// Matches a JSON key that names a secret, like `db_password` or `Authorization`.
+    key_name: Regex,
+    /// `false` when the config disables the key-name rule.
+    key_rule: bool,
 }
 
 /// Shows the rule ids only. The patterns are long and say nothing more.
@@ -69,6 +75,7 @@ impl Scanner {
     /// so an error does not depend on who reads the config.
     pub fn new(config: &ScanConfig, groups: &[Group]) -> Result<Scanner, Error> {
         let mut known: HashSet<&str> = BUILTIN.iter().map(|spec| spec.id).collect();
+        known.insert(KEY_NAME_RULE);
         for custom in &config.rules {
             if !is_rule_id(&custom.id) {
                 return Err(Error::InvalidRuleId {
@@ -121,6 +128,9 @@ impl Scanner {
             marker: Regex::new(MARKER_PATTERN).expect("the marker pattern is valid"),
             allow: config.allow.iter().cloned().collect(),
             groups: groups.to_vec(),
+            key_name: Regex::new(&format!("(?i)(?:{SECRET_NAME})$|^authorization$"))
+                .expect("the key name pattern is valid"),
+            key_rule: !config.disable.iter().any(|off| off == KEY_NAME_RULE),
         })
     }
 
@@ -225,9 +235,18 @@ impl Scanner {
     }
 
     /// Whether this scanner was built for the group.
-    #[allow(dead_code)]
     pub(crate) fn has_group(&self, group: Group) -> bool {
         self.groups.contains(&group)
+    }
+
+    /// Whether a string under this JSON key is a secret by the key's name alone.
+    pub(crate) fn key_names_a_secret(&self, key: &str) -> bool {
+        self.key_rule && self.has_group(Group::Generic) && self.key_name.is_match(key)
+    }
+
+    /// Whether the config lists this exact value as never a finding.
+    pub(crate) fn is_allowed(&self, value: &str) -> bool {
+        self.allow.contains(value)
     }
 }
 
