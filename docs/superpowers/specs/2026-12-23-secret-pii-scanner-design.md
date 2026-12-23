@@ -189,3 +189,15 @@ The first plan covers milestones 1 and 2. Milestone 3 gets its own plan.
 - Module layout inside `scanner/`, the error type, and the shape of the public structs.
 - How the gateway holds its scanners (one per target).
 - Wording of block messages and of command-line output.
+
+## Amendments after the branch review
+
+The review of the first build changed these points. The code and the READMEs follow this section where it differs from the text above or from the plan.
+
+- Rules do not start with `\b`. A token is found after an escaped line break (`\n` in serialized JSON), after `_`, and next to non-ASCII text. Rules whose prefix can end a word (`sk_`, `xapp`, `AKIA`) use an explicit guard.
+- A placeholder is a whole value with the shape of a variable reference or a call. A value that only holds `$` or `(` is a finding.
+- A finding that touches a marker takes the marker with it. Only a match that lies inside one marker is dropped.
+- `url_credentials` accepts no quote, bracket, backslash, `?`, or `#` in the user or the password.
+- `aws_secret_access_key` also reads the name `SecretAccessKey`.
+- The gateway applies the results target to server lines it cannot read as one message, and to responses whose id matches no request. `redact` forwards the line with markers, `block` drops it, and both warn on stderr.
+- The `scanner` binary is the `cli` feature of the crate. It turns on exact numbers for `redact --json`. The gateway uses the library without it.

@@ -17,6 +17,12 @@ cargo test -p scanner
 
 The binary is `target/release/scanner` under the repository root.
 
+The command line is the `cli` feature, which is on by default. A crate that needs only the library turns it off:
+
+```toml
+scanner = { path = "../scanner", default-features = false }
+```
+
 ## Command line
 
 ```
@@ -46,7 +52,7 @@ $ echo "push with ghp_..." | scanner redact
 push with [REDACTED:github_token]
 ```
 
-With `--json`, `redact` writes compact JSON with sorted keys. It refuses input that is not UTF-8 text.
+With `--json`, `redact` writes compact JSON with sorted keys. Numbers keep their digits. It refuses input that is not UTF-8 text.
 
 ### As a pre-commit check
 
@@ -55,6 +61,8 @@ Git hooks pass the staged files as arguments. `scan` exits with 1 when a file ho
 ```bash
 git diff --cached --name-only --diff-filter=ACM -z | xargs -0 scanner scan
 ```
+
+This reads the files as they are in the working tree. They can differ from the staged content.
 
 ## Rules
 
@@ -68,15 +76,17 @@ Every rule belongs to one group.
 
 How the rules behave:
 
+- A token is found wherever it stands: after an escaped line break (`\n` in serialized JSON), after `_`, and next to text that is not ASCII.
 - A rule redacts only the secret part. In `postgres://app:hunter2@db/x` the password becomes the marker and the rest stays.
 - A match must pass a check where a shape alone is weak. A card number needs a valid Luhn checksum. A JWT needs a header with an `alg` member.
 - `generic_assignment` reads `name = value`, where the name ends with a word such as `password`, `secret`, `token`, or `api_key`. So `max_tokens` is not a finding.
 - `high_entropy_string` flags a run of 32 or more base64 characters with high entropy. Lockfile hashes match it. This is why `generic` is off by default.
 - `generic_key_name` applies to JSON only. A string under a key such as `password` or `Authorization` is redacted as a whole.
 - `phone_number` reads the international format only: `+`, a country code, then 8 to 15 digits in total.
-- Placeholders are not findings: an empty value, `${VAR}`, `<your-key>`, `xxxx`, `changeme`, a call such as `get_token()`.
+- Placeholders are not findings: an empty value, `$VAR`, `${VAR}`, `$(command)`, `<your-key>`, `xxxx`, `changeme`, a call such as `get_token()`. The whole value must have that shape. A password that only holds a `$` or a bracket is a finding.
 - When findings overlap, they become one marker. A `secret` rule names it before a `generic` rule, and that before a `pii` rule.
-- Text inside an existing marker is never a finding. A second pass changes nothing.
+- Text inside an existing marker is never a finding. A second pass changes nothing. A finding that touches a marker takes the marker with it, so a marker next to a secret cannot hide the secret.
+- Every rule runs in linear time, also on text made to be slow.
 
 Vendors publish the prefixes of their tokens. Most do not publish the length or the character set.
 For those, the rules follow the public gitleaks and trufflehog rules, with looser lengths.

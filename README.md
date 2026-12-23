@@ -282,7 +282,7 @@ All four agents catch denials with `isPolicyDeniedError(err)` (the canonical pat
 The gateway is a Rust proxy that sits between an MCP client and an MCP server, on stdio. The SDK governs the calls an agent makes in its own code. The gateway governs the tools an agent reaches over the Model Context Protocol, with no change to the agent or the server.
 
 - **Audit.** Each `tools/call` adds one JSON line to an audit log: tool, arguments, outcome, duration, attempts.
-- **Scanning.** The gateway uses the scanner below. Secrets and personal data never enter the audit log. A secret in a tool result becomes a marker before the model reads it. Tool arguments can be redacted or blocked too.
+- **Scanning.** The gateway uses the scanner below. Secrets and personal data that the scanner finds never enter the audit log. A secret that it finds in a tool result becomes a marker before the model reads it. Tool arguments can be redacted or blocked too.
 - **Policy.** Allow and deny lists by tool name pattern, and argument rules by field and regex. A blocked call never reaches the server. Blocked tools are also removed from `tools/list` results.
 - **Timeouts, retries, and cache.** Each is set per tool in `gateway.toml`. Retries and the cache apply only to tools that the config marks as safe.
 - **Clean shutdown.** The gateway stops the server and every process it started. Calls in flight get an error and an audit record.

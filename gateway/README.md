@@ -121,13 +121,22 @@ Each of the targets below has its own rule groups: `secret`, `generic`, `pii`.
 - The cache stores the result as the client got it. A blocked result is not cached.
 - `findings` in the audit record lists result findings with `"where": "result"`.
 
-A scan of 1 MB of text takes about 2 ms. The gateway runs on one thread, so a scan of a very large result delays other calls and timers for that long.
+A scan of 1 MB of text with no findings takes about 2 ms. Text with many findings takes longer. The gateway runs on one thread, so a scan of a very large result delays other calls and timers for that long.
+
+Some server lines are not an answer the gateway can match to a call. The results target still applies to them, because a client may read a tool result in them:
+
+- A line that is not one JSON-RPC message: text that is not JSON, JSON that the gateway's parser refuses, or a batch. The line is scanned as plain text.
+- A response whose id matches no request, such as a second answer to a call.
+
+With `redact`, the client gets such a line with markers. With `block`, the line is dropped. Both cases write a warning to stderr that names the rules. There is no audit record, since no call matches.
 
 ### What is not scanned
 
-- Results of `resources/read` and `prompts/get`.
-- Notifications from the server, such as log and progress messages.
+- Results of `resources/read` and `prompts/get`, and of every request other than `tools/call`.
+- Notifications and requests from the server, such as log, progress, and sampling messages.
 - The message of a JSON-RPC error on its way to the client. The audit log redacts it in `detail`.
+- Object keys, in arguments and in results. Only string values change.
+- The tool name, and `params._meta` of a call.
 - Secrets in encoded form, such as base64 text or an image.
 
 ## Timeouts, retries, and cache

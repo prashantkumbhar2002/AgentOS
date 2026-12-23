@@ -26,7 +26,7 @@ use crate::message::{
     cancelled_notification, result_reply, rpc_error_reply, tool_error_reply, with_id,
 };
 use crate::policy::{Decision, Policy};
-use crate::scan::{ArgumentCheck, ResultCheck, Scanners, result_block_reason};
+use crate::scan::{ArgumentCheck, ResultCheck, Scanners, TextCheck, result_block_reason};
 
 /// Something that happened outside the core.
 #[derive(Debug)]
@@ -383,8 +383,13 @@ impl Core {
     // ---- Messages from the server ----
 
     fn on_server_message(&mut self, message: Message, now: Instant) -> Vec<Action> {
-        let Kind::Response { id } = &message.kind else {
-            return vec![Action::ToClient(message.raw)];
+        let id = match &message.kind {
+            Kind::Response { id } => id,
+            // The gateway cannot tell what such a line holds. It may be a tool result.
+            Kind::Batch | Kind::Other => return self.forward_unread_line(message.raw),
+            Kind::Request { .. } | Kind::Notification { .. } => {
+                return vec![Action::ToClient(message.raw)];
+            }
         };
         if let Some(tool) = self.abandoned.remove(id) {
             // The call has its own record, with its arguments. This one only notes the late answer.
@@ -403,7 +408,9 @@ impl Core {
                 Some(Pending::FilterToolList) => {
                     vec![Action::ToClient(self.filter_tool_list(message))]
                 }
-                _ => vec![Action::ToClient(message.raw)],
+                Some(Pending::Forward) => vec![Action::ToClient(message.raw)],
+                // An answer to nothing the gateway knows of.
+                None => self.forward_unmatched_response(message),
             };
         };
 
@@ -463,6 +470,48 @@ impl Core {
             Action::ToClient(line),
             Action::Audit(self.record(&call, outcome, detail, result_findings, now)),
         ]
+    }
+
+    /// A server line that is not one JSON-RPC message: text that is not JSON,
+    /// or a batch. The gateway passes it on, as it always did. But a client
+    /// with another parser may read a tool result in it, so the results
+    /// target scans it as plain text first.
+    fn forward_unread_line(&self, line: String) -> Vec<Action> {
+        let what = "a server line that is not one JSON-RPC message";
+        match self.scanners.check_text(&line) {
+            TextCheck::Clean => vec![Action::ToClient(line)],
+            TextCheck::Redacted(redacted, findings) => vec![
+                Action::ToClient(redacted),
+                Action::Warn(format!("redacted {what} ({})", rule_list(&findings))),
+            ],
+            TextCheck::Blocked(findings) => vec![Action::Warn(format!(
+                "dropped {what}: it holds sensitive data ({})",
+                rule_list(&findings)
+            ))],
+        }
+    }
+
+    /// A response whose id matches no request: a second answer to a call, or
+    /// an id the server wrote in another form (`1.0` for `1`). A client may
+    /// still take it for the answer to a tool call, so the results target
+    /// applies to it. There is no call to write an audit record for.
+    fn forward_unmatched_response(&self, message: Message) -> Vec<Action> {
+        let what = "a server response that matches no request";
+        let mut response = message.value;
+        let Some(result) = response.get_mut("result") else {
+            return vec![Action::ToClient(message.raw)];
+        };
+        match self.scanners.check_result(result) {
+            ResultCheck::Clean => vec![Action::ToClient(message.raw)],
+            ResultCheck::Redacted(findings) => vec![
+                Action::ToClient(response.to_string()),
+                Action::Warn(format!("redacted {what} ({})", rule_list(&findings))),
+            ],
+            ResultCheck::Blocked(findings) => vec![Action::Warn(format!(
+                "dropped {what}: it holds sensitive data ({})",
+                rule_list(&findings)
+            ))],
+        }
     }
 
     /// Removes the tools that policy blocks by name from a `tools/list` response.
@@ -697,6 +746,15 @@ impl Timing {
 /// the client byte for byte, because nothing is decided on them.
 fn to_server(message: &Message) -> Action {
     Action::ToServer(message.value.to_string())
+}
+
+/// The rules of some findings, for a warning. It names rules, never values.
+fn rule_list(findings: &[FindingSummary]) -> String {
+    let rules: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding.rule.as_str())
+        .collect();
+    format!("rules: {}", rules.join(", "))
 }
 
 /// Reads the outcome of a call from the server's response.
@@ -2717,5 +2775,130 @@ mod tests {
         );
         let actions = core.handle(Event::FromServer(line.clone()), now);
         assert_eq!(actions, [Action::ToClient(line)]);
+    }
+
+    // ---- Scanning: server lines that are not an answer the gateway can match ----
+
+    fn warned(actions: &[Action]) -> bool {
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Warn(_)))
+    }
+
+    /// A tool result that `serde_json` refuses: the text holds half of a
+    /// surrogate pair, as a tool writes it when it cuts a text inside an emoji.
+    /// JavaScript writes and reads such an escape, so a client may accept the line.
+    fn result_line_with_a_lone_surrogate() -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":"cut \ud83d key {}"}}]}}}}"#,
+            token()
+        )
+    }
+
+    #[test]
+    fn unreadable_server_line_with_a_secret_is_redacted() {
+        let mut core = core();
+        let line = result_line_with_a_lone_surrogate();
+        assert_eq!(Message::parse(line.clone()).kind, Kind::Other);
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(
+            to_client_line(&actions),
+            line.replace(&token(), TOKEN_MARKER)
+        );
+        assert!(warned(&actions));
+    }
+
+    #[test]
+    fn unreadable_server_line_with_a_secret_is_dropped_when_results_block() {
+        let mut core = core_with(BLOCK_RESULTS);
+        let actions = answer_with(&mut core, &result_line_with_a_lone_surrogate());
+        assert!(to_client_json(&actions).is_empty());
+        assert!(warned(&actions));
+        // The warning names the rule, never the value.
+        assert!(!format!("{actions:?}").contains(&token()));
+    }
+
+    #[test]
+    fn unreadable_server_line_passes_when_results_are_off() {
+        let mut core = core_with("[scan.results]\naction = \"off\"");
+        let line = result_line_with_a_lone_surrogate();
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(actions, [Action::ToClient(line)]);
+    }
+
+    #[test]
+    fn a_result_nested_too_deep_to_read_is_still_scanned() {
+        let mut core = core();
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"structuredContent":{}"{}"{}}}}}"#,
+            "[".repeat(200),
+            token(),
+            "]".repeat(200)
+        );
+        let actions = answer_with(&mut core, &line);
+        assert_eq!(
+            to_client_line(&actions),
+            line.replace(&token(), TOKEN_MARKER)
+        );
+    }
+
+    #[test]
+    fn a_server_batch_with_a_secret_is_redacted() {
+        let mut core = core();
+        let batch = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":"{}"}}]}}}}]"#,
+            token()
+        );
+        let actions = core.handle(Event::FromServer(batch.clone()), Instant::now());
+        assert_eq!(
+            to_client_line(&actions),
+            batch.replace(&token(), TOKEN_MARKER)
+        );
+    }
+
+    #[test]
+    fn a_result_under_an_unknown_id_is_scanned() {
+        // The id is `1.0`, the request had `1`. The gateway does not match them. A client may.
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1.0,"result":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+            token()
+        );
+        let mut core = core();
+        let actions = answer_with(&mut core, &line);
+        let sent = to_client_line(&actions);
+        assert!(
+            sent.contains(TOKEN_MARKER) && !sent.contains(&token()),
+            "{sent}"
+        );
+        assert!(sent.contains(r#""id":1.0"#), "{sent}");
+        assert!(warned(&actions));
+
+        let mut core = core_with(BLOCK_RESULTS);
+        let actions = answer_with(&mut core, &line);
+        assert!(to_client_json(&actions).is_empty());
+        assert!(warned(&actions));
+    }
+
+    #[test]
+    fn a_second_answer_to_a_call_is_scanned() {
+        let mut core = core();
+        answer_with(&mut core, &text_result_line(1, "ok"));
+        let again = core.handle(
+            Event::FromServer(text_result_line(1, &token())),
+            Instant::now(),
+        );
+        let sent = to_client_line(&again);
+        assert!(
+            sent.contains(TOKEN_MARKER) && !sent.contains(&token()),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn a_clean_result_under_an_unknown_id_passes_byte_for_byte() {
+        let mut core = core();
+        let line = r#"{"result" : {"ok":true},  "id":77, "jsonrpc":"2.0"}"#;
+        let actions = core.handle(Event::FromServer(line.to_string()), Instant::now());
+        assert_eq!(actions, [Action::ToClient(line.to_string())]);
     }
 }

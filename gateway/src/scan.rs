@@ -37,6 +37,16 @@ pub enum ResultCheck {
     Blocked(Vec<FindingSummary>),
 }
 
+/// What the results target decided about a server line that is not one readable answer.
+#[derive(Debug, PartialEq)]
+pub enum TextCheck {
+    Clean,
+    /// The line with markers in place of the findings.
+    Redacted(String, Vec<FindingSummary>),
+    /// The line must not reach the client.
+    Blocked(Vec<FindingSummary>),
+}
+
 pub struct Scanners {
     audit: Option<Scanner>,
     arguments: Option<(Scanner, ScanAction)>,
@@ -128,6 +138,39 @@ impl Scanners {
             return ResultCheck::Blocked(summary);
         }
         ResultCheck::Redacted(summary)
+    }
+
+    /// Applies the results target to a server line as plain text.
+    ///
+    /// For a line the gateway cannot read as one answer: text that is not
+    /// JSON, or a batch. It may still hold a tool result, and a client with
+    /// another parser may read it. A text scan cannot see through JSON
+    /// escapes, and it knows no skip paths. It is the last line of defence,
+    /// not the normal path.
+    pub fn check_text(&self, line: &str) -> TextCheck {
+        let Some((scanner, action)) = &self.results else {
+            return TextCheck::Clean;
+        };
+        let redacted = scanner.redact(line);
+        if redacted.findings.is_empty() {
+            return TextCheck::Clean;
+        }
+        let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+        for finding in &redacted.findings {
+            *counts.entry(&finding.rule).or_default() += 1;
+        }
+        let summary = counts
+            .into_iter()
+            .map(|(rule, count)| FindingSummary {
+                place: Place::Result,
+                rule: rule.to_string(),
+                count,
+            })
+            .collect();
+        if *action == ScanAction::Block {
+            return TextCheck::Blocked(summary);
+        }
+        TextCheck::Redacted(redacted.text.into_owned(), summary)
     }
 }
 
@@ -389,5 +432,32 @@ mod tests {
             ResultCheck::Redacted(_)
         ));
         assert_eq!(result, text_result(&format!("[REDACTED:emp] {}", token())));
+    }
+
+    // ---- Lines the gateway cannot read ----
+
+    #[test]
+    fn text_check_redacts_by_default() {
+        let line = format!("not json, but a key: {}", token());
+        assert_eq!(
+            scanners("").check_text(&line),
+            TextCheck::Redacted(
+                format!("not json, but a key: {MARKER}"),
+                vec![summary(Place::Result, "github_token", 1)]
+            )
+        );
+        assert_eq!(scanners("").check_text("not json"), TextCheck::Clean);
+    }
+
+    #[test]
+    fn text_check_follows_the_results_target() {
+        let line = format!("key: {}", token());
+        let blocking = scanners("[scan.results]\naction = \"block\"");
+        assert_eq!(
+            blocking.check_text(&line),
+            TextCheck::Blocked(vec![summary(Place::Result, "github_token", 1)])
+        );
+        let off = scanners("[scan.results]\naction = \"off\"");
+        assert_eq!(off.check_text(&line), TextCheck::Clean);
     }
 }
