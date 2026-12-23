@@ -92,6 +92,70 @@ pub fn script_value(result: &Value) -> Result<Value, ToolFailure> {
     }
 }
 
+/// What a script gets from the server's answer to a `tools/call` request.
+pub(crate) fn answer_value(answer: &Value) -> Result<Value, ToolFailure> {
+    if let Some(result) = answer.get("result") {
+        return script_value(result);
+    }
+    let message = answer.pointer("/error/message").and_then(Value::as_str);
+    Err(ToolFailure {
+        kind: FailureKind::RpcError,
+        message: message
+            .unwrap_or("the server gave an error with no message")
+            .to_string(),
+    })
+}
+
+/// Why a script cannot call this name.
+pub(crate) fn unknown_tool(name: &str) -> ToolFailure {
+    ToolFailure {
+        kind: FailureKind::UnknownTool,
+        message: format!("no tool named \"{name}\""),
+    }
+}
+
+/// A server that never ends its list must not fill the memory.
+const MAX_PAGES: usize = 1000;
+
+/// Collects a `tools/list` that comes in pages.
+#[derive(Default)]
+pub(crate) struct Pages {
+    pub(crate) tools: Vec<Tool>,
+    cursors: HashSet<String>,
+}
+
+/// What to do after one page.
+pub(crate) enum Step {
+    /// Ask for the page with this cursor.
+    Next(String),
+    Done,
+    /// The list does not end. The tools so far are kept.
+    Endless,
+    /// The answer is an error, or it has no list.
+    Unusable,
+}
+
+impl Pages {
+    pub(crate) fn add(&mut self, answer: &Value) -> Step {
+        let page = answer.pointer("/result/tools").and_then(Value::as_array);
+        let Some(page) = page else {
+            return Step::Unusable;
+        };
+        self.tools
+            .extend(page.iter().filter_map(Tool::from_listing));
+        let next = answer.pointer("/result/nextCursor");
+        let Some(next) = next.and_then(Value::as_str) else {
+            return Step::Done;
+        };
+        let new = self.cursors.insert(next.to_string());
+        if new && self.cursors.len() < MAX_PAGES {
+            Step::Next(next.to_string())
+        } else {
+            Step::Endless
+        }
+    }
+}
+
 /// The text of the text items of a result, joined by line breaks.
 fn joined_text(result: &Value) -> String {
     let items = result.get("content").and_then(Value::as_array);

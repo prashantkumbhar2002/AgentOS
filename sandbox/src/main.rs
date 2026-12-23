@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use sandbox::api::typescript_api;
+use sandbox::client::ChildSession;
 use sandbox::config::SandboxConfig;
 use sandbox::{CancelToken, Engine, NoTools, Outcome, RunReport, RunRequest};
 
@@ -37,6 +39,18 @@ enum Mode {
         config: Option<PathBuf>,
         /// A file with the body of an async function.
         script: PathBuf,
+        /// An MCP server whose tools the script can call, after `--`.
+        #[arg(last = true)]
+        server: Vec<String>,
+    },
+    /// Print the typed API of a server's tools.
+    Api {
+        /// The config file. Without it, every setting has its default.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+        /// The MCP server command and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        server: Vec<String>,
     },
 }
 
@@ -51,7 +65,12 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.mode {
         None => serve(cli.config, cli.server),
-        Some(Mode::Run { config, script }) => run(config, script),
+        Some(Mode::Run {
+            config,
+            script,
+            server,
+        }) => run(config, script, &server),
+        Some(Mode::Api { config, server }) => api(config, &server),
     };
     let code = result.unwrap_or_else(|error| {
         // `{:#}` prints the whole chain of causes on one line.
@@ -75,7 +94,7 @@ fn serve(config: Option<PathBuf>, server: Vec<String>) -> anyhow::Result<i32> {
     code
 }
 
-fn run(config: Option<PathBuf>, script: PathBuf) -> anyhow::Result<i32> {
+fn run(config: Option<PathBuf>, script: PathBuf, server: &[String]) -> anyhow::Result<i32> {
     let config = SandboxConfig::load(config.as_deref())?;
     let code = std::fs::read_to_string(&script)
         .with_context(|| format!("cannot read the script {}", script.display()))?;
@@ -85,7 +104,35 @@ fn run(config: Option<PathBuf>, script: PathBuf) -> anyhow::Result<i32> {
         limits: &config.limits,
         cancel: CancelToken::default(),
     };
-    Ok(print_report(&engine.run(request, &mut NoTools)))
+    if server.is_empty() {
+        return Ok(print_report(&engine.run(request, &mut NoTools)));
+    }
+    let mut session = ChildSession::start(server, &config.tools.name)?;
+    let code = print_report(&engine.run(request, &mut session));
+    close(session);
+    Ok(code)
+}
+
+fn api(config: Option<PathBuf>, server: &[String]) -> anyhow::Result<i32> {
+    let config = SandboxConfig::load(config.as_deref())?;
+    let session = ChildSession::start(server, &config.tools.name)?;
+    let api = typescript_api(session.tools(), config.tools.api_max_bytes);
+    close(session);
+    if api.shortened {
+        eprintln!(
+            "mcp-sandbox: the typed API is larger than api_max_bytes ({}), so each tool has its short form",
+            config.tools.api_max_bytes
+        );
+    }
+    print!("{}", api.text);
+    Ok(EXIT_OK)
+}
+
+/// A server that does not exit by itself changes nothing about the result.
+fn close(session: ChildSession) {
+    if let Err(error) = session.close() {
+        eprintln!("mcp-sandbox: {error:#}");
+    }
 }
 
 /// The value goes to stdout. Console output and the error go to stderr.

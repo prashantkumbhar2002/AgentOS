@@ -5,6 +5,7 @@
 #![deny(clippy::print_stdout)]
 
 pub mod api;
+pub mod client;
 pub mod config;
 pub mod engine;
 pub mod log;

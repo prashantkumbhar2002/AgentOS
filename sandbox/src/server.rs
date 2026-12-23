@@ -4,7 +4,7 @@
 //! `run_code` tool and passes every other message through. The core does no
 //! I/O and starts no thread. `runtime` does both.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use mcp_gateway::message::{
     INVALID_REQUEST, Id, Kind, Message, SERVER_EXITED, cancelled_notification, result_reply,
@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::api::typescript_api;
 use crate::config::SandboxConfig;
-use crate::engine::{FailureKind, Interrupted, Outcome, RunReport, ToolAnswer, ToolFailure};
-use crate::tools::{Tool, ToolList, script_value};
+use crate::engine::{Interrupted, Outcome, RunReport, ToolAnswer};
+use crate::tools::{Pages, Step, Tool, ToolList, answer_value, unknown_tool};
 
 /// Something that happened outside the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,10 +68,7 @@ pub enum Action {
 }
 
 /// Ids of the requests that the sandbox itself sends to the child.
-const OWN_IDS: &str = "mcp-sandbox:";
-
-/// A child that never ends its list must not fill the memory.
-const MAX_PAGES: usize = 1000;
+pub(crate) const OWN_IDS: &str = "mcp-sandbox:";
 
 /// Whether the sandbox offers its tool in this session.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,8 +84,7 @@ enum Mode {
 struct Listing {
     /// The id of the page in flight.
     id: Id,
-    tools: Vec<Tool>,
-    cursors: HashSet<String>,
+    pages: Pages,
 }
 
 /// A client's `tools/list` that the child has not answered yet.
@@ -327,8 +323,7 @@ impl Proxy {
         out.push(Action::ToChild(list_request(&id, None)));
         self.listing = Some(Listing {
             id,
-            tools: Vec::new(),
-            cursors: HashSet::new(),
+            pages: Pages::default(),
         });
     }
 
@@ -355,7 +350,7 @@ impl Proxy {
             run.inner = None;
             out.push(Action::AnswerToolCall {
                 run: *number,
-                answer: Ok(tool_answer(&message.value)),
+                answer: Ok(answer_value(&message.value)),
             });
         }
     }
@@ -364,35 +359,24 @@ impl Proxy {
         let Some(mut listing) = self.listing.take() else {
             return;
         };
-        let Some(page) = message
-            .value
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-        else {
-            out.push(Action::Warn(
-                "the server gave no usable tool list, so scripts have no tools".to_string(),
-            ));
-            return self.finish_listing(Vec::new(), out);
+        let warning = match listing.pages.add(&message.value) {
+            Step::Next(cursor) => {
+                listing.id = self.own_id();
+                out.push(Action::ToChild(list_request(&listing.id, Some(&cursor))));
+                self.listing = Some(listing);
+                return;
+            }
+            Step::Done => None,
+            Step::Endless => {
+                Some("the server's tool list does not end, so scripts have only its first pages")
+            }
+            Step::Unusable => {
+                listing.pages.tools.clear();
+                Some("the server gave no usable tool list, so scripts have no tools")
+            }
         };
-        listing
-            .tools
-            .extend(page.iter().filter_map(Tool::from_listing));
-
-        let next = message.value.pointer("/result/nextCursor");
-        let Some(next) = next.and_then(Value::as_str) else {
-            return self.finish_listing(listing.tools, out);
-        };
-        let new = listing.cursors.insert(next.to_string());
-        if !new || listing.cursors.len() >= MAX_PAGES {
-            out.push(Action::Warn(
-                "the server's tool list does not end, so scripts have only its first pages"
-                    .to_string(),
-            ));
-            return self.finish_listing(listing.tools, out);
-        }
-        listing.id = self.own_id();
-        out.push(Action::ToChild(list_request(&listing.id, Some(next))));
-        self.listing = Some(listing);
+        out.extend(warning.map(|text| Action::Warn(text.to_string())));
+        self.finish_listing(listing.pages.tools, out);
     }
 
     /// The list is complete: builds the entry and releases what waited for it.
@@ -521,10 +505,7 @@ impl Proxy {
         }
         // The list never holds the sandbox's own tool.
         if !self.tools.contains(name) {
-            return answer(Ok(Err(ToolFailure {
-                kind: FailureKind::UnknownTool,
-                message: format!("no tool named \"{name}\""),
-            })));
+            return answer(Ok(Err(unknown_tool(name))));
         }
         let id = self.own_id();
         out.push(Action::ToChild(
@@ -649,20 +630,6 @@ impl Proxy {
     }
 }
 
-/// What a script gets from the child's answer to a tool call.
-fn tool_answer(answer: &Value) -> Result<Value, ToolFailure> {
-    if let Some(result) = answer.get("result") {
-        return script_value(result);
-    }
-    let message = answer.pointer("/error/message").and_then(Value::as_str);
-    Err(ToolFailure {
-        kind: FailureKind::RpcError,
-        message: message
-            .unwrap_or("the server gave an error with no message")
-            .to_string(),
-    })
-}
-
 /// The answer to a `run_code` request.
 fn run_reply(request: &Id, report: &RunReport) -> String {
     let text = match (report.outcome, &report.value, &report.error) {
@@ -703,7 +670,7 @@ fn is_own(id: &Id) -> bool {
     matches!(id, Id::Str(text) if text.starts_with(OWN_IDS))
 }
 
-fn list_request(id: &Id, cursor: Option<&str>) -> String {
+pub(crate) fn list_request(id: &Id, cursor: Option<&str>) -> String {
     let params = match cursor {
         Some(cursor) => json!({"cursor": cursor}),
         None => json!({}),
@@ -721,7 +688,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::engine::ScriptError;
+    use crate::engine::{FailureKind, ScriptError, ToolFailure};
 
     // ---- Helpers ----
 
