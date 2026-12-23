@@ -194,7 +194,7 @@ fn an_rpc_error_and_an_unknown_tool_throw_too() {
         outcomes(&report),
         [
             ("rpc", CallOutcome::RpcError),
-            ("missing", CallOutcome::UnknownTool)
+            ("(unknown)", CallOutcome::UnknownTool)
         ]
     );
 }
@@ -258,4 +258,29 @@ fn the_tools_object_is_not_a_promise() {
         common::eval("return typeof tools.then;"),
         json!("undefined")
     );
+}
+
+#[test]
+fn a_very_long_tool_name_is_unknown_and_not_kept() {
+    // The host must not hold what the script puts in a name.
+    let mut tools = FakeTools::new();
+    let report = common::run_tools(
+        "try { await tools['x'.repeat(1000000)]({}); } catch (e) { return [e.kind, e.message.length < 200]; }",
+        &mut tools,
+    );
+    assert_eq!(common::value(&report), json!(["unknown_tool", true]));
+    assert!(tools.calls.is_empty());
+    assert_eq!(outcomes(&report), [("(unknown)", CallOutcome::UnknownTool)]);
+}
+
+#[test]
+fn arguments_nested_too_deep_are_a_type_error() {
+    let mut tools = FakeTools::new().returns("x", json!(1));
+    let report = common::run_tools(
+        "let v = 1; for (let i = 0; i < 200; i++) v = [v]; \
+         try { await tools.x({v}); return 'sent'; } catch (e) { return e.name; }",
+        &mut tools,
+    );
+    assert_eq!(common::value(&report), json!("TypeError"));
+    assert!(tools.calls.is_empty());
 }

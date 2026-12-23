@@ -14,8 +14,10 @@ use serde_json::{Value, json};
 
 use crate::api::typescript_api;
 use crate::config::SandboxConfig;
-use crate::engine::{Interrupted, Outcome, RunReport, ToolAnswer};
-use crate::tools::{Pages, Step, Tool, ToolList, answer_value, unknown_tool};
+use crate::engine::{Interrupted, Outcome, RunReport, ToolAnswer, UNKNOWN_TOOL};
+use crate::tools::{
+    OWN_IDS, Pages, Step, Tool, ToolList, answer_value, is_own, server_message, unknown_tool,
+};
 
 /// Something that happened outside the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,9 +68,6 @@ pub enum Action {
         report: RunReport,
     },
 }
-
-/// Ids of the requests that the sandbox itself sends to the child.
-pub(crate) const OWN_IDS: &str = "mcp-sandbox:";
 
 /// Whether the sandbox offers its tool in this session.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -160,7 +159,7 @@ impl Proxy {
         let mut out = Vec::new();
         match event {
             Event::FromClient(line) => self.on_client(Message::parse(line), &mut out),
-            Event::FromChild(line) => self.on_child(Message::parse(line), &mut out),
+            Event::FromChild(line) => self.on_child(server_message(line), &mut out),
             Event::ClientClosed => self.client_closed(&mut out),
             Event::ChildClosed => self.child_closed(&mut out),
             Event::ToolCall { run, name, args } => self.tool_call(run, &name, &args, &mut out),
@@ -572,7 +571,7 @@ impl Proxy {
         true
     }
 
-    fn run_done(&mut self, number: u64, report: RunReport, out: &mut Vec<Action>) {
+    fn run_done(&mut self, number: u64, mut report: RunReport, out: &mut Vec<Action>) {
         // A script thread can end while its call is on its way to the child.
         self.cancel_inner(number, out);
         let Some(run) = self.runs.remove(&number) else {
@@ -580,6 +579,12 @@ impl Proxy {
         };
         if !run.ended {
             out.push(Action::ToClient(run_reply(&run.request, &report)));
+        }
+        // Any other name is text of the script, which can hold tool data.
+        for call in &mut report.tool_calls {
+            if !self.tools.contains(&call.tool) {
+                call.tool = UNKNOWN_TOOL.to_string();
+            }
         }
         out.push(Action::Log {
             run: number,
@@ -666,10 +671,6 @@ or to filter and combine their results.
 The tools:
 ";
 
-fn is_own(id: &Id) -> bool {
-    matches!(id, Id::Str(text) if text.starts_with(OWN_IDS))
-}
-
 pub(crate) fn list_request(id: &Id, cursor: Option<&str>) -> String {
     let params = match cursor {
         Some(cursor) => json!({"cursor": cursor}),
@@ -688,7 +689,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::engine::{FailureKind, ScriptError, ToolFailure};
+    use crate::engine::{CallOutcome, FailureKind, ScriptError, ToolCallRecord, ToolFailure};
 
     // ---- Helpers ----
 
@@ -1624,5 +1625,73 @@ mod tests {
         // The waiting run does not start, and nobody gets a reply.
         let report = report(Outcome::Cancelled);
         assert_eq!(done(&mut proxy, 1, &report), [logged(1, "a", &report)]);
+    }
+
+    // ---- Answers that cannot be parsed ----
+
+    /// JSON that is valid, but nested deeper than the parser goes.
+    fn deep() -> String {
+        format!("{}1{}", "[".repeat(200), "]".repeat(200))
+    }
+
+    #[test]
+    fn an_inner_answer_nested_too_deep_fails_the_call() {
+        let mut proxy = running(1);
+        tool_call(&mut proxy, 1, "echo");
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":"mcp-sandbox:2","result":{{"structuredContent":{{"v":{}}}}}}}"#,
+            deep()
+        );
+        let actions = child(&mut proxy, line);
+        let [
+            Action::AnswerToolCall {
+                run: 1,
+                answer: Ok(Err(failure)),
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(failure.kind, FailureKind::RpcError);
+    }
+
+    #[test]
+    fn a_listing_nested_too_deep_gives_an_empty_list() {
+        let mut proxy = proxy();
+        initialize(&mut proxy);
+        let line = format!(
+            r#"{{"result":{{"tools":[{{"name":"a","inputSchema":{}}}]}},"id":"mcp-sandbox:1"}}"#,
+            deep()
+        );
+        let actions = child(&mut proxy, line);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(is_warning(&actions[0]));
+    }
+
+    #[test]
+    fn a_deep_answer_to_the_client_passes_byte_for_byte() {
+        let mut proxy = ready("", &["echo"]);
+        let line = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{}}}"#, deep());
+        assert_eq!(child(&mut proxy, &line), [Action::ToClient(line)]);
+    }
+
+    #[test]
+    fn the_log_names_only_tools_of_the_list() {
+        // A call that was cancelled on its way was never checked against the list.
+        let mut proxy = running(1);
+        let mut report = report(Outcome::Cancelled);
+        report.tool_calls = ["echo", "text from a tool"]
+            .map(|tool| ToolCallRecord {
+                tool: tool.to_string(),
+                outcome: CallOutcome::Cancelled,
+                duration: Duration::ZERO,
+            })
+            .to_vec();
+        let actions = done(&mut proxy, 1, &report);
+        let Some(Action::Log { report, .. }) = actions.last() else {
+            panic!("{actions:?}");
+        };
+        let names: Vec<_> = report.tool_calls.iter().map(|call| &call.tool).collect();
+        assert_eq!(names, ["echo", "(unknown)"]);
     }
 }

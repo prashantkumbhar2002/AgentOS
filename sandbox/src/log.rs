@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{LogSection, ScanSection};
 use crate::engine::RunReport;
 
-/// A longer tool name is cut in the log. Only a script can produce one.
+/// A longer tool name is cut in the log.
 const MAX_NAME_CHARS: usize = 128;
 
 /// One line of the log. The keys are written in this order.
@@ -96,8 +96,8 @@ impl RunLog {
         serde_json::to_string(&record).expect("a record of strings and numbers is JSON")
     }
 
-    /// `tools[text]({})` lets a script put any text here, tool data included.
-    /// So the name is redacted first, then cut.
+    /// The core replaces every name that is not in the tool list. A listed name
+    /// comes from the server: it is redacted and cut like other untrusted text.
     fn tool_name(&self, name: &str) -> String {
         let redacted = self.scanner.redact(name);
         match redacted.text.char_indices().nth(MAX_NAME_CHARS) {
@@ -279,8 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_name_from_the_script_is_redacted_and_cut() {
-        // `tools[x]({})` puts any text in the name of an unknown tool.
+    fn a_tool_name_is_redacted_and_cut() {
         let folder = tempfile::tempdir().unwrap();
         let log = open(&folder, true, "").unwrap();
         let mut report = report();

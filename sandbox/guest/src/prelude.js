@@ -49,6 +49,9 @@
     }
   }
 
+  // JSON parsers on the way to the tool refuse text nested deeper than 128.
+  const MAX_DEPTH = 100;
+
   // Arguments are plain JSON data. JSON.stringify would drop or change what
   // is not (a function, undefined, NaN, a Date), so each such value is refused.
   const checkJson = (value, where, parents) => {
@@ -64,6 +67,9 @@
         break;
       default:
         throw new TypeError(`${where} is a ${typeof value}, which is not JSON data`);
+    }
+    if (parents.length >= MAX_DEPTH) {
+      throw new TypeError("the arguments are nested too deep");
     }
     if (parents.includes(value)) {
       throw new TypeError(`${where} contains itself`);

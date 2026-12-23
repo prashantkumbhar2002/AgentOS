@@ -274,3 +274,19 @@ fn a_server_with_no_tools_capability_gives_an_empty_api() {
     );
     assert_eq!(done.code, 0);
 }
+
+#[test]
+fn a_tool_answer_nested_too_deep_is_an_rpc_error() {
+    let script = r#"
+        read a; echo '{"id":"mcp-sandbox:1","result":{"capabilities":{"tools":{}}}}'
+        read b; read c; echo '{"id":"mcp-sandbox:2","result":{"tools":[{"name":"t"}]}}'
+        read d; echo '{"id":"mcp-sandbox:3","result":{"structuredContent":DEEP}}'
+        cat > /dev/null"#
+        .replace("DEEP", &format!("{}1{}", "[".repeat(200), "]".repeat(200)));
+    let case = Case::new("try { await tools.t({}); } catch (e) { return e.kind; }")
+        .config("[limits]\ntimeout_ms = 5000");
+    let mut command = case.command("run");
+    command.arg(case.script()).args(["--", "sh", "-c", &script]);
+    let done = finish(command.output().unwrap());
+    assert_eq!(done.stdout, "\"rpc_error\"\n", "{}", done.stderr);
+}

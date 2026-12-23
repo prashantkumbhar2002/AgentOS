@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use mcp_gateway::message::{Id, Kind, Message, PARSE_ERROR};
+use serde_json::{Value, json};
 
 use crate::engine::{FailureKind, ToolFailure};
 
@@ -92,6 +93,40 @@ pub fn script_value(result: &Value) -> Result<Value, ToolFailure> {
     }
 }
 
+/// Ids of the requests that the sandbox itself sends to the server.
+pub(crate) const OWN_IDS: &str = "mcp-sandbox:";
+
+pub(crate) fn is_own(id: &Id) -> bool {
+    matches!(id, Id::Str(text) if text.starts_with(OWN_IDS))
+}
+
+/// Parses a line from the server.
+///
+/// The JSON parser refuses text nested deeper than 128 levels. When such a line
+/// answers a request of the sandbox, it becomes an error answer, so that the
+/// request ends and the line does not pass to the client.
+pub(crate) fn server_message(line: String) -> Message {
+    /// Unknown members are skipped without a depth limit.
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        id: String,
+    }
+
+    let mut message = Message::parse(line);
+    if message.kind == Kind::Other
+        && let Ok(Envelope { id }) = serde_json::from_str(&message.raw)
+        && id.starts_with(OWN_IDS)
+    {
+        message.value = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": PARSE_ERROR, "message": "the server's answer is nested too deep"},
+        });
+        message.kind = Kind::Response { id: Id::Str(id) };
+    }
+    message
+}
+
 /// What a script gets from the server's answer to a `tools/call` request.
 pub(crate) fn answer_value(answer: &Value) -> Result<Value, ToolFailure> {
     if let Some(result) = answer.get("result") {
@@ -170,8 +205,6 @@ fn joined_text(result: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

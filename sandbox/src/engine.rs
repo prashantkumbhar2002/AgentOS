@@ -13,6 +13,12 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::watch::{RunClock, Watch};
 
+/// The name in a record of a call to a tool that does not exist.
+pub(crate) const UNKNOWN_TOOL: &str = "(unknown)";
+
+/// No tool has a longer name. MCP recommends 128 characters at most.
+const MAX_TOOL_NAME_BYTES: usize = 256;
+
 /// How often the engine looks at the clock of a running script.
 const TICK: Duration = Duration::from_millis(10);
 
@@ -340,6 +346,18 @@ impl bindings::ScriptRunnerImports for RunState {
         if self.tool_calls.len() >= self.max_tool_calls as usize {
             return Err(self.stop(Outcome::LimitCalls));
         }
+        // The script chooses the name. The host keeps no large one.
+        if name.len() > MAX_TOOL_NAME_BYTES {
+            self.tool_calls.push(ToolCallRecord {
+                tool: UNKNOWN_TOOL.to_string(),
+                outcome: CallOutcome::UnknownTool,
+                duration: Duration::ZERO,
+            });
+            return Ok(Err(bindings::ToolFailure {
+                kind: bindings::FailureKind::UnknownTool,
+                message: format!("no tool has a name of {} bytes", name.len()),
+            }));
+        }
         let started = Instant::now();
         let answer = match self.requests.send((name.clone(), args)) {
             Ok(()) => self.answers.recv().unwrap_or(Err(Interrupted::Cancelled)),
@@ -373,7 +391,12 @@ impl bindings::ScriptRunnerImports for RunState {
         let duration = started.elapsed();
         self.watch.add_wait(duration);
         self.tool_calls.push(ToolCallRecord {
-            tool: name,
+            // The name of an unknown tool is text of the script: it can hold tool data.
+            tool: if outcome == CallOutcome::UnknownTool {
+                UNKNOWN_TOOL.to_string()
+            } else {
+                name
+            },
             outcome,
             duration,
         });
@@ -544,6 +567,12 @@ impl Engine {
             Ok(Ok(value)) => {
                 report.outcome = Outcome::Ok;
                 report.value = Some(value);
+            }
+            // The error reaches the client, so it counts as output too.
+            Ok(Err(failure))
+                if failure.name.len().saturating_add(failure.message.len()) > state.output_left =>
+            {
+                report.outcome = Outcome::LimitOutput;
             }
             Ok(Err(failure)) => {
                 report.outcome = Outcome::ScriptError;

@@ -68,7 +68,7 @@ for (const i of stale) {
 return { labelled: stale.length };
 ```
 
-- The argument types come from each tool's `inputSchema`, with properties in alphabetical order. The return type comes from `outputSchema`, else it is `unknown`.
+- The argument types come from each tool's `inputSchema`, with properties in alphabetical order. The return type comes from `outputSchema`, else it is `unknown`. `args: object` means that the generator cannot read the schema: the description has to say what the tool takes.
 - When the API is larger than `api_max_bytes`, each tool gets a short form: its name, `args: object`, and the first line of its description.
 - The other tools stay in the list. `hide_others = true` removes them from the list. A client that knows a name can still call it: use the gateway's policy to block a tool.
 - A tool of the server that has the sandbox's tool name is hidden. `tools.name` renames the sandbox's tool.
@@ -86,7 +86,7 @@ return { labelled: stale.length };
 | `rpc_error` | The server answered with a JSON-RPC error. |
 | `unknown_tool` | The tool is not in the server's list. Nothing was sent. |
 
-- Arguments must be plain JSON data. A function, `undefined`, `NaN`, a `Date`, or a `Map` throws a `TypeError`, and nothing is sent.
+- Arguments must be plain JSON data, at most 100 levels deep. A function, `undefined`, `NaN`, a `Date`, or a `Map` throws a `TypeError`, and nothing is sent.
 - `console.log`, `info`, `warn`, `error`, and `debug` go into the answer.
 - A script has the JavaScript language and nothing else: no files, no network, no processes, no `import`, `require`, `fetch`, or `setTimeout`.
 - Each run gets a fresh WebAssembly instance. Nothing carries over to the next run.
@@ -110,7 +110,7 @@ Console output follows as a second text item.
 | `compute_ms` | 2000 | Time the script itself runs. Waits for tools do not count. | `limit_compute` |
 | `timeout_ms` | 60000 | Total time of one run, waits included. | `limit_time` |
 | `max_tool_calls` | 50 | Tool calls in one run. | `limit_calls` |
-| `max_output_bytes` | 1048576 | Returned value plus console output. | `limit_output` |
+| `max_output_bytes` | 1048576 | Returned value or error text, plus console output. | `limit_output` |
 | `max_code_bytes` | 262144 | Size of the script. | `script_error` |
 | `max_concurrent_runs` | 4 | Runs at the same time. More runs wait. | |
 
@@ -128,6 +128,7 @@ Each run adds one JSON line to `log.path`:
 - Outcomes of a tool call: `ok`, `tool_error`, `rpc_error`, `unknown_tool`, `cancelled`.
 - The [scanner](../scanner/README.md) redacts the code first, with all three rule groups. `log.code = false` leaves the code out. The hash is of the code as received.
 - The log holds no tool arguments, no tool results, and no error text. The gateway's audit log has the arguments.
+- A call to a tool that is not in the list has the name `(unknown)`, because a script can put any text there.
 - Run numbers start at 1 in each session.
 
 ## Config reference

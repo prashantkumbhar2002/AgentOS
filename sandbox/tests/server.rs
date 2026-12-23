@@ -266,3 +266,20 @@ async fn a_start_error_exits_2() {
         );
     }
 }
+
+#[tokio::test]
+async fn tool_data_in_a_tool_name_stays_out_of_the_log() {
+    let mut session = started("").await;
+    session
+        .run_ok(
+            "const s = await tools.echo({text: ['MAR', 'KER'].join('')}); \
+             try { await tools[s]({}); } catch (e) {} \
+             try { await tools[s.repeat(1000000)]({}); } catch (e) {} \
+             return 1;",
+        )
+        .await;
+    let log = session.log_records(1).await;
+    assert_eq!(log[0]["tool_calls"][1]["tool"], "(unknown)");
+    assert_eq!(log[0]["tool_calls"][2]["tool"], "(unknown)");
+    assert!(!log[0].to_string().contains("MARKER"));
+}

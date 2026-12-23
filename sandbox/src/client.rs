@@ -9,12 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use mcp_gateway::message::{Id, Kind, Message, cancelled_notification, result_reply};
+use mcp_gateway::message::{Id, Kind, cancelled_notification, result_reply};
 use serde_json::{Value, json};
 
 use crate::engine::{FailureKind, Interrupted, ToolAnswer, ToolFailure, ToolHost};
-use crate::server::{OWN_IDS, list_request};
-use crate::tools::{Pages, Step, ToolList, answer_value, unknown_tool};
+use crate::server::list_request;
+use crate::tools::{OWN_IDS, Pages, Step, ToolList, answer_value, server_message, unknown_tool};
 use crate::watch::RunClock;
 
 /// How long the server gets to answer each request of the start.
@@ -190,7 +190,7 @@ impl ChildSession {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err(NoAnswer::Ended),
             };
-            let message = Message::parse(line);
+            let message = server_message(line);
             match &message.kind {
                 Kind::Response { id: answered } if answered == id => return Ok(message.value),
                 Kind::Request { id, method } if method == "ping" => {

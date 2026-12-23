@@ -365,3 +365,19 @@ fn a_small_run_takes_under_50_ms() {
     let each = started.elapsed() / 20;
     assert!(each < Duration::from_millis(50), "{each:?}");
 }
+
+#[test]
+fn an_error_message_counts_as_output() {
+    let limits = Limits {
+        max_output_bytes: 1000,
+        ..tight()
+    };
+    let run = |code| common::run_with(code, &limits, &mut NoTools);
+    let report = run(r#"throw new Error("x".repeat(5000));"#);
+    assert_eq!(report.outcome, Outcome::LimitOutput);
+    assert_eq!(report.error, None);
+    let report = run(r#"const e = new Error("m"); e.name = "x".repeat(5000); throw e;"#);
+    assert_eq!(report.outcome, Outcome::LimitOutput);
+    let report = run(r#"throw new Error("x".repeat(500));"#);
+    assert_eq!(report.outcome, Outcome::ScriptError);
+}

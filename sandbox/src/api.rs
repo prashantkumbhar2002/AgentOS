@@ -56,6 +56,10 @@ fn full_member(tool: &Tool, text: &mut String) {
         comment(description, MEMBER, text);
     }
     let args = match render(&tool.input_schema, 0, MEMBER) {
+        // The schema says more than this generator reads: do not claim "no arguments".
+        Rendered { text, .. } if text == "unknown" && has_hidden_arguments(&tool.input_schema) => {
+            "object".to_string()
+        }
         // No properties to name: the tool takes an empty object.
         Rendered { text, .. } if text == "unknown" => "{}".to_string(),
         Rendered { text, .. } => text,
@@ -68,6 +72,14 @@ fn full_member(tool: &Tool, text: &mut String) {
         "{pad}{}(args: {args}): Promise<{returns}>;\n",
         name(&tool.name)
     ));
+}
+
+/// `true` when a schema without a readable type can still ask for arguments.
+fn has_hidden_arguments(schema: &Value) -> bool {
+    let parts = ["$ref", "allOf", "anyOf", "oneOf", "patternProperties"];
+    let open = schema.get("additionalProperties");
+    parts.iter().any(|part| schema.get(part).is_some())
+        || open.is_some_and(|open| *open != Value::Bool(false))
 }
 
 /// `/** <first line of the description> */ name(args: object): Promise<unknown>;`
@@ -137,7 +149,12 @@ fn render(schema: &Value, depth: usize, indent: usize) -> Rendered {
     if let Some(values) = object.get("enum").and_then(Value::as_array) {
         return Rendered::union_of(values.iter().map(|value| Rendered::plain(literal(value))));
     }
-    for key in ["anyOf", "oneOf"] {
+    // A union beside named properties mostly says which of them go together.
+    let named = object
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| !properties.is_empty());
+    for key in ["anyOf", "oneOf"].into_iter().filter(|_| !named) {
         if let Some(options) = object.get(key).and_then(Value::as_array) {
             return Rendered::union_of(
                 options
@@ -646,5 +663,38 @@ mod tests {
     fn enum_text_cannot_leave_its_literal() {
         let ty = args_type(json!({"e": {"enum": ["a\" | evil", "line\nbreak", "*/"]}}));
         assert_eq!(ty, r#"{ e: "a\" | evil" | "line\nbreak" | "*/" }"#);
+    }
+
+    #[test]
+    fn arguments_that_cannot_be_read_are_an_open_object() {
+        for schema in [
+            json!({"$ref": "#/$defs/x"}),
+            json!({"allOf": [{"$ref": "#/$defs/x"}]}),
+            json!({"type": "object", "anyOf": [{"$ref": "#/$defs/x"}, {"$ref": "#/$defs/y"}]}),
+            json!({"type": "object", "additionalProperties": true}),
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        ] {
+            let text = api_for(tool("t", "", schema.clone())).text;
+            assert!(
+                text.contains("  t(args: object): Promise"),
+                "{schema}: {text}"
+            );
+        }
+        let closed = json!({"type": "object", "additionalProperties": false});
+        assert!(api_for(tool("t", "", closed)).text.contains("t(args: {})"));
+    }
+
+    #[test]
+    fn properties_win_over_a_union_beside_them() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "anyOf": [{"required": ["a"]}, {"required": ["b"]}]
+        });
+        let text = api_for(tool("t", "", schema)).text;
+        assert!(
+            text.contains("t(args: { a?: string; b?: string })"),
+            "{text}"
+        );
     }
 }
