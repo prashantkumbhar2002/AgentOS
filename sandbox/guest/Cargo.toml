@@ -1,0 +1,21 @@
+[package]
+name = "sandbox-guest"
+version = "0.1.0"
+edition = "2024"
+description = "The WebAssembly guest of the code mode sandbox: QuickJS and the glue that runs one script"
+publish = false
+
+# The guest builds for WebAssembly only, so it is not a member of the repository workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rquickjs = "0.15.0"
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

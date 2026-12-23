@@ -1,3 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["gateway", "scanner"]
+members = ["gateway", "scanner", "sandbox"]
+# The sandbox guest builds for WebAssembly only. The sandbox build script builds it.
+exclude = ["sandbox/guest"]
+
+# The sandbox compiles its guest with Cranelift when a process starts. A debug
+# build of that compiler takes many seconds per test binary.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3

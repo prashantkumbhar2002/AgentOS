@@ -1,0 +1,15 @@
+package agentos:sandbox@0.1.0;
+
+/// The contract between the sandbox host and the guest that runs one script.
+world script-runner {
+  enum failure-kind { tool-error, rpc-error, unknown-tool }
+  record tool-failure { kind: failure-kind, message: string }
+  record script-failure { name: string, message: string, line: option<u32>, column: option<u32> }
+
+  /// One tool call. `args` and the ok value are JSON text.
+  import call-tool: func(name: string, args: string) -> result<string, tool-failure>;
+  /// One console line. `level` is log, info, warn, error, or debug.
+  import console: func(level: string, text: string);
+  /// Runs the body of an async function. The ok value is JSON text.
+  export run: func(code: string) -> result<string, script-failure>;
+}

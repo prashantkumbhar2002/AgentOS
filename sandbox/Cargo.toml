@@ -1,0 +1,15 @@
+[package]
+name = "sandbox"
+version = "0.1.0"
+edition = "2024"
+description = "Runs model-written JavaScript inside WebAssembly, with limits, in front of an MCP server"
+publish = false
+
+[[bin]]
+name = "mcp-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.157"
+wasmtime = "52.0.1"
+wasmtime-wasi = "52.0.1"
