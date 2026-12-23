@@ -32,6 +32,8 @@ The sandbox adds that limit: the script has no files, no network, and no process
 - Files, network, or state that a script keeps between runs.
 - Tool calls that run in parallel inside one script.
 - A search tool for very large tool sets.
+- Timers. A script has no `setTimeout` and no sleep.
+- `run_code` in front of a server that offers no tools.
 - The sandbox inside the gateway process.
 - A link between a run and the gateway's audit records for its calls.
 - Use from the governance SDK.
@@ -46,7 +48,7 @@ The build fails, even with green tests, if one of these holds:
 - A script makes the sandbox hang, crash, or use memory past its cap.
 - One run sees data from another run.
 - A tool description changes the generated API beyond its own comment.
-- A log record or an error message holds the text of a tool argument or a tool result.
+- The run log holds the text of a tool result, or of an error message that a tool or a script produced.
 
 ## Approaches
 
@@ -117,7 +119,7 @@ declare const tools: {
 - The API comes from each tool's `inputSchema`. The return type comes from `outputSchema` when the tool has one. It is `unknown` otherwise.
 - The generator handles objects, required and optional properties, the basic types, arrays, `enum`, `const`, and `anyOf`/`oneOf`. Any other schema part becomes `unknown`.
 - A tool name that is not a JavaScript identifier is reached as `tools["the-name"]`.
-- A tool description is untrusted text. It goes into a comment and cannot end that comment.
+- The description of a tool and of each property goes into a comment. Both are untrusted text, and neither can end its comment.
 - When the API is larger than `api_max_bytes`, each tool gets a short form: its name, `args: object`, and the first line of its description. A warning goes to stderr.
 - The other tools stay in the tool list. `hide_others = true` removes them, so the model has only `run_code`.
 
@@ -125,10 +127,12 @@ declare const tools: {
 
 - `await tools.name(args)` sends one `tools/call` to the child and waits for the answer. Calls run one at a time.
 - The call returns `structuredContent` when the result has it. Otherwise it returns the text of the result's text items, joined with line breaks. Items that are not text do not reach the script.
-- A result with `isError: true`, a JSON-RPC error, and a call to a tool that is not in the list each throw a `ToolError`. The script can catch it. A call to an unknown tool sends nothing to the child.
+- A result with `isError: true`, a JSON-RPC error, and a call to a tool that is not in the list each throw a `ToolError`. The script can catch it.
+- A `ToolError` has the tool name, a `kind` (`tool_error`, `rpc_error`, `unknown_tool`), and the message text that the child sent. A gateway denial is a `tool_error` whose message starts with the gateway's own words, so a script can tell it from a tool failure.
+- A call to an unknown tool sends nothing to the child. A gateway below hides the tools that its policy denies by name, so such a tool is unknown to the script. The run log records the attempt.
 - Arguments must be plain JSON data. Anything else throws before a call is sent.
 - `console.log` and its siblings write to a capture buffer.
-- The script has standard JavaScript only: no `require`, no `import`, no `fetch`, no timers that outlive the run, no file or process object.
+- The script has the JavaScript language and its built-in objects only: no `require`, no `import`, no `fetch`, no `setTimeout`, no file or process object. The `run_code` description says so.
 - `Date.now()` and `Math.random()` work.
 - Numbers are JavaScript numbers. An integer above 2^53 loses precision when it passes through a script.
 
@@ -139,7 +143,7 @@ declare const tools: {
 - A limit is hit: `isError: true`, with the name of the limit. Console output up to that point is included.
 - The client cancels the request: the run stops within 100 ms. An inner tool call in flight is cancelled at the child.
 
-The error text names the cause. It never holds tool arguments or tool results.
+The answer to `run_code` goes to the client that could also call the tools directly. It may hold tool data: the returned value is made from it, and an error message can quote it. The run log is stricter (see "Run log").
 
 ## Limits
 
@@ -163,7 +167,7 @@ The error text names the cause. It never holds tool arguments or tool results.
 - Every message other than the ones below passes through unchanged, byte for byte, in both directions.
 - `tools/list` answers gain the `run_code` entry. With `hide_others`, they hold only that entry.
 - `tools/call` for `run_code` is handled by the sandbox. Every other `tools/call` passes through.
-- The client sees `run_code` also when the server below offers no tools.
+- `initialize` passes through unchanged. When the server below has no `tools` capability, the sandbox offers no `run_code`, passes everything through, and writes a warning to stderr.
 - The sandbox fetches the full tool list itself, also across pages, once the session is initialized. It fetches again after `notifications/tools/list_changed`. A `run_code` call that arrives before the list is ready waits for it.
 - Requests that the sandbox sends to the child use ids that cannot collide with a client's ids.
 - A tool below that has the sandbox's tool name is hidden. A warning goes to stderr. `tools.name` in the config renames the sandbox's tool.
@@ -175,12 +179,14 @@ The error text names the cause. It never holds tool arguments or tool results.
 One JSON line per run, in the file `log.path`.
 
 ```json
-{"ts":"2026-12-24T10:15:02.114Z","run":"r-000017","outcome":"ok","duration_ms":412,"compute_ms":9,"code_sha256":"9f2c…","code":"const issues = await tools.list_issues(…","tool_calls":[{"tool":"list_issues","outcome":"ok","duration_ms":180},{"tool":"add_label","outcome":"error","duration_ms":95}]}
+{"ts":"2026-12-24T10:15:02.114Z","run":"r-000017","outcome":"ok","duration_ms":412,"compute_ms":9,"code_sha256":"9f2c…","code":"const issues = await tools.list_issues(…","tool_calls":[{"tool":"list_issues","outcome":"ok","duration_ms":180},{"tool":"add_label","outcome":"tool_error","duration_ms":95}]}
 ```
 
 - Outcomes: `ok`, `script_error`, `limit_memory`, `limit_compute`, `limit_time`, `limit_calls`, `limit_output`, `cancelled`, `internal_error`.
+- Outcomes of a tool call: `ok`, `tool_error`, `rpc_error`, `unknown_tool`, `cancelled`.
 - The code is logged after the scanner redacts it, with all three scanner groups. `log.code = false` leaves it out. The hash is always there, and it is the hash of the code as received.
-- The record holds no tool arguments and no tool results. The gateway's audit log has them.
+- The code can hold argument values that the model wrote as literals. That is the reason for the scanner pass. The `[scan]` table of the config takes the same `disable`, `allow`, and `rules` keys as the gateway's, so both logs can use one rule set.
+- Beyond the code, the record holds names, outcome codes, and numbers only: no tool arguments, no tool results, and no message text of an error. The gateway's audit log has the arguments and results.
 
 ## Configuration
 
@@ -204,6 +210,11 @@ api_max_bytes = 32768
 [log]
 path = "sandbox-runs.jsonl"
 code = true
+
+[scan]
+disable = []
+allow = []
+# [[scan.rules]] as in gateway.toml
 ```
 
 ## Command line
@@ -237,7 +248,8 @@ Later, outside this design: parallel tool calls, a faster start from a snapshot,
 - Isolation tests: a global that one run sets is absent in the next. Runs at the same time do not see each other.
 - API tests: each schema form, a tool name that is not an identifier, a description that tries to close its comment, the short form past `api_max_bytes`.
 - Proxy tests: pass-through byte for byte, the changed `tools/list`, a list in pages, a list change, a name clash, cancellation, child exit during a run.
-- One end-to-end test with the real gateway and a fake MCP server: a script calls an allowed tool and a denied tool. The gateway's audit log holds both calls, and the script catches the denial.
+- Log tests: a run whose tool result and error message hold a marker text leaves no trace of that text in the run log.
+- One end-to-end test with the real gateway and a fake MCP server: a script calls an allowed tool, a tool that an argument rule denies, and a tool that the gateway hides. The gateway's audit log holds the first two calls. The script catches both failures, and the run log shows `ok`, `tool_error`, and `unknown_tool`.
 - Speed: in a release build, a run of `return 1 + 1` takes under 50 ms after start.
 
 ## Constraints
