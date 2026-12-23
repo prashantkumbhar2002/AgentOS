@@ -39,6 +39,6 @@ fn the_script_has_no_way_out() {
     );
     assert_eq!(
         common::eval("return Object.keys(globalThis).sort();"),
-        json!(["console"])
+        json!(["ToolError", "console", "tools"])
     );
 }

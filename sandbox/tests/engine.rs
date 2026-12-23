@@ -2,7 +2,8 @@
 
 mod common;
 
-use sandbox::Outcome;
+use common::FakeTools;
+use sandbox::{CallOutcome, FailureKind, Outcome};
 use serde_json::json;
 
 #[test]
@@ -102,4 +103,159 @@ fn text_outside_ascii_round_trips() {
     let report = common::run(r#"console.log("héllo 日本"); return "→";"#);
     assert_eq!(report.console, "héllo 日本\n");
     assert_eq!(common::value(&report), json!("→"));
+}
+
+// ---- Tool calls ----
+
+fn outcomes(report: &sandbox::RunReport) -> Vec<(&str, CallOutcome)> {
+    report
+        .tool_calls
+        .iter()
+        .map(|call| (call.tool.as_str(), call.outcome))
+        .collect()
+}
+
+#[test]
+fn a_tool_call_returns_the_tools_value() {
+    let mut tools = FakeTools::new().returns("add", json!({"sum": 3}));
+    let report = common::run_tools(
+        "const r = await tools.add({a:1,b:2}); return r.sum;",
+        &mut tools,
+    );
+    assert_eq!(common::value(&report), json!(3));
+    assert_eq!(tools.calls, [("add".to_string(), json!({"a": 1, "b": 2}))]);
+    assert_eq!(outcomes(&report), [("add", CallOutcome::Ok)]);
+}
+
+#[test]
+fn calls_run_in_order() {
+    let mut tools = FakeTools::new()
+        .returns("a", json!(1))
+        .returns("b", json!(2));
+    let report = common::run_tools(
+        "await tools.a({}); await tools.b({}); return 0;",
+        &mut tools,
+    );
+    assert_eq!(report.outcome, Outcome::Ok);
+    assert_eq!(tools.names_called(), ["a", "b"]);
+}
+
+#[test]
+fn a_name_that_is_not_an_identifier_works() {
+    let mut tools = FakeTools::new().returns("get-item", json!("ok"));
+    let report = common::run_tools(r#"return await tools["get-item"]({id: 1});"#, &mut tools);
+    assert_eq!(common::value(&report), json!("ok"));
+    assert_eq!(tools.calls, [("get-item".to_string(), json!({"id": 1}))]);
+}
+
+#[test]
+fn no_arguments_means_an_empty_object() {
+    let mut tools = FakeTools::new().returns("ping", json!("pong"));
+    let report = common::run_tools("return await tools.ping();", &mut tools);
+    assert_eq!(common::value(&report), json!("pong"));
+    assert_eq!(tools.calls, [("ping".to_string(), json!({}))]);
+}
+
+#[test]
+fn a_tool_error_throws_a_tool_error() {
+    let mut tools =
+        FakeTools::new().fails("x", FailureKind::ToolError, "Blocked by gateway policy: no");
+    let report = common::run_tools(
+        "try { await tools.x({}); return 'no throw'; } \
+         catch (e) { return [e instanceof ToolError, e instanceof Error, e.name, e.tool, e.kind, e.message]; }",
+        &mut tools,
+    );
+    assert_eq!(
+        common::value(&report),
+        json!([
+            true,
+            true,
+            "ToolError",
+            "x",
+            "tool_error",
+            "Blocked by gateway policy: no"
+        ])
+    );
+    assert_eq!(outcomes(&report), [("x", CallOutcome::ToolError)]);
+}
+
+#[test]
+fn an_rpc_error_and_an_unknown_tool_throw_too() {
+    let mut tools = FakeTools::new().fails("rpc", FailureKind::RpcError, "boom");
+    let report = common::run_tools(
+        "const kinds = []; \
+         try { await tools.rpc({}); } catch (e) { kinds.push(e.kind); } \
+         try { await tools.missing({}); } catch (e) { kinds.push(e.kind); } \
+         return kinds;",
+        &mut tools,
+    );
+    assert_eq!(common::value(&report), json!(["rpc_error", "unknown_tool"]));
+    assert_eq!(
+        outcomes(&report),
+        [
+            ("rpc", CallOutcome::RpcError),
+            ("missing", CallOutcome::UnknownTool)
+        ]
+    );
+}
+
+#[test]
+fn an_uncaught_tool_error_ends_the_run() {
+    let mut tools = FakeTools::new().fails("x", FailureKind::ToolError, "bad input");
+    let report = common::run_tools("await tools.x({}); return 1;", &mut tools);
+    let error = common::script_error(&report);
+    assert_eq!(error.name, "ToolError");
+    assert_eq!(error.message, "bad input");
+}
+
+#[test]
+fn arguments_must_be_plain_json() {
+    for value in [
+        "10n",
+        "() => 1",
+        "new Map()",
+        "undefined",
+        "NaN",
+        "Infinity",
+        "new Date(0)",
+        "Symbol('s')",
+        "(() => { const a = {}; a.a = a; return a; })()",
+    ] {
+        let mut tools = FakeTools::new().returns("x", json!(null));
+        let code = format!(
+            "try {{ await tools.x({{v: {value}}}); return 'sent'; }} catch (e) {{ return e.name; }}"
+        );
+        let report = common::run_tools(&code, &mut tools);
+        assert_eq!(common::value(&report), json!("TypeError"), "{value}");
+        assert!(tools.calls.is_empty(), "{value}");
+    }
+    // The arguments themselves must be an object.
+    let mut tools = FakeTools::new().returns("x", json!(null));
+    let report = common::run_tools(
+        "try { await tools.x([1]); return 'sent'; } catch (e) { return e.name; }",
+        &mut tools,
+    );
+    assert_eq!(common::value(&report), json!("TypeError"));
+    assert!(tools.calls.is_empty());
+}
+
+#[test]
+fn nested_json_arguments_pass_unchanged() {
+    let mut tools = FakeTools::new().tool("x", |args, _| Ok(Ok(args.clone())));
+    let report = common::run_tools(
+        r#"return await tools.x({a: [1, 2.5, "s", null, true, {b: {}}], "k k": ""});"#,
+        &mut tools,
+    );
+    assert_eq!(
+        common::value(&report),
+        json!({"a": [1, 2.5, "s", null, true, {"b": {}}], "k k": ""})
+    );
+}
+
+#[test]
+fn the_tools_object_is_not_a_promise() {
+    assert_eq!(
+        common::eval("return typeof tools.then;"),
+        json!("undefined")
+    );
 }

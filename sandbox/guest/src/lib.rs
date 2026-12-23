@@ -11,7 +11,7 @@ mod bindings {
     export!(Runner with_types_in self);
 }
 
-use bindings::{Guest, ScriptFailure};
+use bindings::{FailureKind, Guest, ScriptFailure};
 use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
 use rquickjs::{Context, Ctx, Error, Function, Object, Promise, Runtime, Value};
@@ -65,6 +65,23 @@ fn install_globals(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         "__host_console",
         Function::new(ctx.clone(), |level: String, text: String| {
             bindings::console(&level, &text);
+        })?,
+    )?;
+    globals.set(
+        "__host_call",
+        Function::new(ctx.clone(), |name: String, args: String| {
+            // The prelude reads this pair: a status, then the value or the message.
+            match bindings::call_tool(&name, &args) {
+                Ok(value) => vec!["ok".to_string(), value],
+                Err(failure) => {
+                    let kind = match failure.kind {
+                        FailureKind::ToolError => "tool_error",
+                        FailureKind::RpcError => "rpc_error",
+                        FailureKind::UnknownTool => "unknown_tool",
+                    };
+                    vec![kind.to_string(), failure.message]
+                }
+            }
         })?,
     )?;
     ctx.eval::<(), _>(PRELUDE)

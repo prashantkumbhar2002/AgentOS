@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use wasmtime::Store;
@@ -256,6 +258,22 @@ struct RunState {
     wasi: WasiCtx,
     table: ResourceTable,
     console: String,
+    tool_calls: Vec<ToolCallRecord>,
+    /// Why the host stopped the run. Set just before the host traps.
+    stop: Option<Outcome>,
+    /// The way to the thread that owns the `ToolHost`.
+    requests: mpsc::Sender<(String, serde_json::Value)>,
+    answers: mpsc::Receiver<ToolAnswer>,
+}
+
+type ToolAnswer = Result<Result<serde_json::Value, ToolFailure>, Interrupted>;
+
+impl RunState {
+    /// Stops the run. The trap unwinds the guest, so a script cannot catch it.
+    fn stop(&mut self, outcome: Outcome) -> wasmtime::Error {
+        self.stop.get_or_insert(outcome);
+        wasmtime::Error::msg(format!("the host stopped the run: {}", outcome.code()))
+    }
 }
 
 impl WasiView for RunState {
@@ -271,12 +289,44 @@ impl bindings::ScriptRunnerImports for RunState {
     fn call_tool(
         &mut self,
         name: String,
-        _args: String,
+        args: String,
     ) -> wasmtime::Result<Result<String, bindings::ToolFailure>> {
-        Ok(Err(bindings::ToolFailure {
-            kind: bindings::FailureKind::UnknownTool,
-            message: format!("no tool named \"{name}\""),
-        }))
+        let args: serde_json::Value = serde_json::from_str(&args)
+            .map_err(|error| wasmtime::Error::msg(format!("the guest sent bad JSON: {error}")))?;
+        let started = Instant::now();
+        let answer = match self.requests.send((name.clone(), args)) {
+            Ok(()) => self.answers.recv().unwrap_or(Err(Interrupted::Cancelled)),
+            Err(_) => Err(Interrupted::Cancelled),
+        };
+        let (outcome, reply) = match answer {
+            Ok(Ok(value)) => (CallOutcome::Ok, Ok(Ok(value.to_string()))),
+            Ok(Err(failure)) => {
+                let (outcome, kind) = match failure.kind {
+                    FailureKind::ToolError => {
+                        (CallOutcome::ToolError, bindings::FailureKind::ToolError)
+                    }
+                    FailureKind::RpcError => {
+                        (CallOutcome::RpcError, bindings::FailureKind::RpcError)
+                    }
+                    FailureKind::UnknownTool => {
+                        (CallOutcome::UnknownTool, bindings::FailureKind::UnknownTool)
+                    }
+                };
+                let failure = bindings::ToolFailure {
+                    kind,
+                    message: failure.message,
+                };
+                (outcome, Ok(Err(failure)))
+            }
+            Err(Interrupted::Cancelled) => (CallOutcome::Cancelled, Err(Outcome::Cancelled)),
+            Err(Interrupted::TimedOut) => (CallOutcome::Cancelled, Err(Outcome::LimitTime)),
+        };
+        self.tool_calls.push(ToolCallRecord {
+            tool: name,
+            outcome,
+            duration: started.elapsed(),
+        });
+        reply.map_err(|outcome| self.stop(outcome))
     }
 
     fn console(&mut self, level: String, text: String) -> wasmtime::Result<()> {
@@ -314,37 +364,63 @@ impl Engine {
     }
 
     /// Runs one script in a fresh instance and reports how it ended.
-    pub fn run(&self, request: RunRequest<'_>, _tools: &mut dyn ToolHost) -> RunReport {
-        let started = Instant::now();
-        let mut report = RunReport {
-            outcome: Outcome::InternalError,
-            value: None,
-            console: String::new(),
-            error: None,
-            duration: Duration::ZERO,
-            compute: Duration::ZERO,
-            tool_calls: Vec::new(),
+    ///
+    /// The script runs on its own thread. This thread serves its tool calls,
+    /// because a wasmtime store cannot hold the borrowed `tools`.
+    pub fn run(&self, request: RunRequest<'_>, tools: &mut dyn ToolHost) -> RunReport {
+        let clock = RunClock {
+            started: Instant::now(),
+            timeout: Duration::from_millis(request.limits.timeout_ms),
+            cancel: request.cancel.clone(),
         };
-
+        let (requests, incoming) = mpsc::channel::<(String, serde_json::Value)>();
+        let (outgoing, answers) = mpsc::channel::<ToolAnswer>();
         let state = RunState {
             wasi: empty_wasi(),
             table: ResourceTable::new(),
             console: String::new(),
+            tool_calls: Vec::new(),
+            stop: None,
+            requests,
+            answers,
         };
+
+        let mut report = thread::scope(|scope| {
+            let script = scope.spawn(|| self.execute(request.code, state));
+            // The loop ends when the script thread drops its sender.
+            for (name, args) in incoming {
+                let answer = tools.call_tool(&name, &args, &clock);
+                if outgoing.send(answer).is_err() {
+                    break;
+                }
+            }
+            script
+                .join()
+                .unwrap_or_else(|_| RunReport::failed(Outcome::InternalError))
+        });
+        report.duration = clock.started.elapsed();
+        report
+    }
+
+    /// Instantiates the guest, runs the script, and reads the outcome.
+    fn execute(&self, code: &str, state: RunState) -> RunReport {
         let mut store = Store::new(&self.inner.engine, state);
         let result = bindings::ScriptRunner::instantiate(
             &mut store,
             &self.inner.component,
             &self.inner.linker,
         )
-        .and_then(|guest| guest.call_run(&mut store, request.code));
+        .and_then(|guest| guest.call_run(&mut store, code));
+        let state = store.into_data();
 
-        match result {
-            Ok(Ok(value)) => {
+        let mut report = RunReport::failed(Outcome::InternalError);
+        match (result, state.stop) {
+            (_, Some(stopped)) => report.outcome = stopped,
+            (Ok(Ok(value)), None) => {
                 report.outcome = Outcome::Ok;
                 report.value = Some(value);
             }
-            Ok(Err(failure)) => {
+            (Ok(Err(failure)), None) => {
                 report.outcome = Outcome::ScriptError;
                 report.error = Some(ScriptError {
                     name: failure.name,
@@ -353,11 +429,25 @@ impl Engine {
                     column: failure.column,
                 });
             }
-            Err(_) => {}
+            (Err(_), None) => {}
         }
-        report.console = store.into_data().console;
-        report.duration = started.elapsed();
+        report.console = state.console;
+        report.tool_calls = state.tool_calls;
         report
+    }
+}
+
+impl RunReport {
+    fn failed(outcome: Outcome) -> RunReport {
+        RunReport {
+            outcome,
+            value: None,
+            console: String::new(),
+            error: None,
+            duration: Duration::ZERO,
+            compute: Duration::ZERO,
+            tool_calls: Vec::new(),
+        }
     }
 }
 

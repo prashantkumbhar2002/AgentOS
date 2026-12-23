@@ -34,4 +34,72 @@
     error: level("error"),
     debug: level("debug"),
   };
+
+  // ---- Tools ----
+
+  const hostCall = globalThis.__host_call;
+  delete globalThis.__host_call;
+
+  class ToolError extends Error {
+    constructor(tool, kind, message) {
+      super(message);
+      this.name = "ToolError";
+      this.tool = tool;
+      this.kind = kind;
+    }
+  }
+
+  // Arguments are plain JSON data. JSON.stringify would drop or change what
+  // is not (a function, undefined, NaN, a Date), so each such value is refused.
+  const checkJson = (value, where, parents) => {
+    if (value === null) return;
+    switch (typeof value) {
+      case "string":
+      case "boolean":
+        return;
+      case "number":
+        if (Number.isFinite(value)) return;
+        throw new TypeError(`${where} is not a finite number`);
+      case "object":
+        break;
+      default:
+        throw new TypeError(`${where} is a ${typeof value}, which is not JSON data`);
+    }
+    if (parents.includes(value)) {
+      throw new TypeError(`${where} contains itself`);
+    }
+    const inside = [...parents, value];
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => checkJson(item, `${where}[${index}]`, inside));
+      return;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError(`${where} is not a plain object`);
+    }
+    for (const key of Object.keys(value)) {
+      checkJson(value[key], `${where}.${key}`, inside);
+    }
+  };
+
+  const callTool = async (name, args = {}) => {
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      throw new TypeError(`the arguments of tool "${name}" must be an object`);
+    }
+    checkJson(args, "arguments", []);
+    const [status, payload] = hostCall(name, JSON.stringify(args));
+    if (status === "ok") return JSON.parse(payload);
+    throw new ToolError(name, status, payload);
+  };
+
+  // Every string key is a tool. The host decides which names exist.
+  // `then` is left out, so that `await tools` does not treat it as a promise.
+  globalThis.tools = new Proxy(Object.freeze({}), {
+    get: (_, key) =>
+      typeof key !== "string" || key === "then" ? undefined : (args) => callTool(key, args),
+    set: () => false,
+    defineProperty: () => false,
+    deleteProperty: () => false,
+  });
+  globalThis.ToolError = ToolError;
 })();
