@@ -288,6 +288,17 @@ The gateway is a Rust proxy that sits between an MCP client and an MCP server, o
 
 The gateway runs by itself today, with its own config file and audit file. It does not yet talk to the AgentOS API. See [`gateway/README.md`](gateway/README.md) for the build steps, the config reference, and the behaviour rules.
 
+### 13. Secret and PII Scanner (`scanner/`)
+
+The scanner is a Rust library and command-line tool. It finds secrets and personal data in text and JSON, and replaces each finding with a marker such as `[REDACTED:github_token]`.
+
+- **Rules in three groups.** `secret` holds known formats: cloud keys, API tokens with a vendor prefix, private key blocks, JWTs, passwords inside URLs. `generic` holds guesses from context. `pii` holds emails, phone numbers, and payment cards.
+- **Checks against false alarms.** A card number needs a valid checksum. A JWT needs a real header. Placeholders such as `${VAR}` are not findings.
+- **Safe to log.** A finding holds the rule and the position, never the value. The scanner has no network code.
+- **Command line.** `scanner scan` exits with 1 when a file holds a secret, so it works as a pre-commit check. `scanner redact` writes a redacted copy.
+
+See [`scanner/README.md`](scanner/README.md) for the rule list, the config, and the library API.
+
 ---
 
 ## The Dashboard
@@ -381,6 +392,7 @@ The dashboard supports **dark and light themes** with a toggle in the top bar.
 | Queue | BullMQ + Redis (optional) |
 | Workflow Engine | Restate v1 (durable execution) + custom DAG engine |
 | MCP Gateway | Rust (stable), Tokio |
+| Secret and PII Scanner | Rust (stable), `regex` |
 | Frontend | React 18, Vite, TailwindCSS, shadcn/ui |
 | Server State | TanStack Query v5 |
 | Client State | Zustand |
@@ -435,12 +447,18 @@ AgentOS/
 │   └── governance-sdk/         # Provider-agnostic SDK
 │       └── src/                #   + adapters (anthropic / openai / langchain)
 │                               #   + langsmith.ts (opt-in fanout bridge)
-├── gateway/                    # MCP gateway (Rust). A Cargo project of its own,
-│   │                           #   outside the npm workspaces
+├── Cargo.toml                  # Cargo workspace: gateway and scanner. The Rust
+│                               #   crates are outside the npm workspaces
+├── gateway/                    # MCP gateway (Rust)
 │   ├── src/                    # proxy.rs (rules, no I/O), runtime.rs (process,
 │   │                           #   pipes, timers), policy, cache, audit, config
 │   ├── tests/                  # End-to-end tests against a fake MCP server
 │   └── docs/                   # Design spec and implementation plan
+├── scanner/                    # Secret and PII scanner (Rust): library and CLI
+│   ├── src/                    # scanner.rs (engine), builtin.rs (rule table),
+│   │                           #   check.rs, json.rs, main.rs (CLI)
+│   ├── tests/                  # CLI tests and corpus properties
+│   └── benches/                # Scan speed benchmark
 ├── specs/                      # Feature specs (incl. 015-restate-durable-execution)
 └── docs/
     ├── SetUp.md                # Setup guide + API curl reference
@@ -511,6 +529,7 @@ curl -X POST http://localhost:8080/DAGWorkflowEngine/wf-demo-001/run/send \
 - Durable workflow engine on Restate — DAG validation, topological parallel execution, joins, conditional branching, six node types, durable approval gates, and persisted executions
 - LangSmith fanout bridge in the SDK with isolated buffer/breaker, redaction, and dashboard deep-links
 - MCP gateway in Rust: stdio proxy with an audit log, allow and deny policy, per-tool timeouts, retries, and a result cache
+- Secret and PII scanner in Rust: a library and CLI that replace secrets and personal data in text and JSON with markers
 
 **Planned**
 
@@ -534,6 +553,7 @@ See [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) and the `specs/` directory fo
 | [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md) | Full technical design — data model, API reference, frontend architecture, security, design principles |
 | [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) | Spec-ready reference for in-flight enhancements (durable workflows, LangSmith fanout) |
 | [`gateway/README.md`](gateway/README.md) | MCP gateway: build and run, `gateway.toml` reference, audit outcomes, behaviour rules |
+| [`scanner/README.md`](scanner/README.md) | Secret and PII scanner: command line, rule list, config, library API |
 | `specs/` | Per-feature specifications, implementation plans, research notes, and task checklists |
 
 ---

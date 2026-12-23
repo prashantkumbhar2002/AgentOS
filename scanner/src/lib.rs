@@ -47,6 +47,15 @@ pub struct Finding {
     pub end: usize,
 }
 
+/// The id of every built-in rule: the rule table in its order, then the JSON key rule.
+pub fn rule_ids() -> Vec<&'static str> {
+    builtin::BUILTIN
+        .iter()
+        .map(|spec| spec.id)
+        .chain([scanner::KEY_NAME_RULE])
+        .collect()
+}
+
 /// The text that replaces a finding. `marker("email")` gives `[REDACTED:email]`.
 pub fn marker(rule: &str) -> String {
     format!("[REDACTED:{rule}]")
