@@ -300,6 +300,18 @@ The scanner is a Rust library and command-line tool. It finds secrets and person
 
 See [`scanner/README.md`](scanner/README.md) for the rule list, the config, and the library API.
 
+### 14. Code Mode Sandbox (`sandbox/`)
+
+The sandbox is a Rust MCP server that adds one tool, `run_code`, in front of the gateway or any other MCP server. The model writes one JavaScript program that calls many tools, and gets back only the result.
+
+- **Isolation.** Each script runs in QuickJS inside a fresh WebAssembly instance. It has no files, no network, and no processes. A tool call is its only way out.
+- **Limits.** Memory, compute time, total time, tool calls, and output size are capped. A script cannot catch a limit.
+- **Typed API.** The tool description holds a TypeScript declaration of the server's tools, made from their schemas.
+- **Governance.** In front of the gateway, each tool call of a script passes the gateway's policy, scan, and audit log.
+- **Run log.** Each run adds one JSON line: the redacted code, its hash, the outcome, and the tool calls.
+
+See [`sandbox/README.md`](sandbox/README.md) for the script rules, the limits, and the config reference.
+
 ---
 
 ## The Dashboard
@@ -394,6 +406,7 @@ The dashboard supports **dark and light themes** with a toggle in the top bar.
 | Workflow Engine | Restate v1 (durable execution) + custom DAG engine |
 | MCP Gateway | Rust (stable), Tokio |
 | Secret and PII Scanner | Rust (stable), `regex` |
+| Code Mode Sandbox | Rust (stable), Wasmtime, QuickJS on WebAssembly |
 | Frontend | React 18, Vite, TailwindCSS, shadcn/ui |
 | Server State | TanStack Query v5 |
 | Client State | Zustand |
@@ -448,8 +461,8 @@ AgentOS/
 │   └── governance-sdk/         # Provider-agnostic SDK
 │       └── src/                #   + adapters (anthropic / openai / langchain)
 │                               #   + langsmith.ts (opt-in fanout bridge)
-├── Cargo.toml                  # Cargo workspace: gateway and scanner. The Rust
-│                               #   crates are outside the npm workspaces
+├── Cargo.toml                  # Cargo workspace: gateway, scanner, and sandbox.
+│                               #   The Rust crates are outside the npm workspaces
 ├── gateway/                    # MCP gateway (Rust)
 │   ├── src/                    # proxy.rs (rules, no I/O), runtime.rs (process,
 │   │                           #   pipes, timers), policy, cache, audit, scan, config
@@ -460,6 +473,12 @@ AgentOS/
 │   │                           #   check.rs, json.rs, main.rs (CLI)
 │   ├── tests/                  # CLI tests and corpus properties
 │   └── benches/                # Scan speed benchmark
+├── sandbox/                    # Code mode sandbox (Rust): run_code for MCP
+│   ├── src/                    # engine.rs (limits), server.rs (proxy rules, no I/O),
+│   │                           #   runtime.rs, api.rs (typed API), log.rs, main.rs
+│   ├── guest/                  # The WebAssembly guest with QuickJS
+│   ├── wit/                    # Interface between host and guest
+│   └── tests/                  # Limits, CLI, and end-to-end with the gateway
 ├── specs/                      # Feature specs (incl. 015-restate-durable-execution)
 └── docs/
     ├── SetUp.md                # Setup guide + API curl reference
@@ -531,6 +550,7 @@ curl -X POST http://localhost:8080/DAGWorkflowEngine/wf-demo-001/run/send \
 - LangSmith fanout bridge in the SDK with isolated buffer/breaker, redaction, and dashboard deep-links
 - MCP gateway in Rust: stdio proxy with an audit log, allow and deny policy, per-tool timeouts, retries, a result cache, and secret scanning of arguments and results
 - Secret and PII scanner in Rust: a library and CLI that replace secrets and personal data in text and JSON with markers
+- Code mode sandbox in Rust: a `run_code` tool that runs model-written JavaScript inside WebAssembly, with limits, a typed API, and a run log
 
 **Planned**
 
@@ -555,6 +575,7 @@ See [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) and the `specs/` directory fo
 | [`docs/ENHANCEMENTS.md`](docs/ENHANCEMENTS.md) | Spec-ready reference for in-flight enhancements (durable workflows, LangSmith fanout) |
 | [`gateway/README.md`](gateway/README.md) | MCP gateway: build and run, `gateway.toml` reference, audit outcomes, behaviour rules |
 | [`scanner/README.md`](scanner/README.md) | Secret and PII scanner: command line, rule list, config, library API |
+| [`sandbox/README.md`](sandbox/README.md) | Code mode sandbox: script rules, limits, `sandbox.toml` reference, run log |
 | `specs/` | Per-feature specifications, implementation plans, research notes, and task checklists |
 
 ---

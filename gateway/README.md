@@ -213,6 +213,12 @@ An invalid `[scan]` section stops the gateway at start, like an invalid policy p
 - When the server exits mid-session, every pending request gets a JSON-RPC error, and the gateway exits with the server's code.
 - A JSON-RPC batch from the client is rejected with an "invalid request" error. Otherwise a batch could skip policy.
 
+## With the code mode sandbox
+
+[`mcp-sandbox`](../sandbox/README.md) runs in front of the gateway: `mcp-sandbox -- mcp-gateway --config gateway.toml -- <server command>`.
+It lets the model call many tools from one script.
+Each of those calls reaches the gateway as a normal `tools/call`, so policy, scanning, and the audit log apply to it.
+
 ## What the server receives
 
 The server must read exactly what policy judged. So the gateway is strict with the client and plain with the server.
