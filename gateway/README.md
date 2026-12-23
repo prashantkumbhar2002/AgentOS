@@ -14,10 +14,12 @@ MCP client  <-- stdio -->  mcp-gateway  <-- stdio -->  MCP server
 ## Build
 
 ```bash
-cargo build --release
+cargo build --release -p mcp-gateway
 ```
 
-The binary is `target/release/mcp-gateway`.
+The gateway is a member of the Cargo workspace at the repository root.
+The command works from any folder in the repository.
+The binary is `target/release/mcp-gateway` under the repository root.
 
 ## Run
 
