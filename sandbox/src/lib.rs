@@ -8,6 +8,7 @@ pub mod api;
 pub mod config;
 pub mod engine;
 pub mod log;
+pub mod runtime;
 pub mod server;
 pub mod tools;
 mod watch;

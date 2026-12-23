@@ -1,6 +1,8 @@
 //! Helpers that the integration tests share.
 #![allow(dead_code)]
 
+pub mod session;
+
 use std::sync::OnceLock;
 
 use sandbox::{CancelToken, Engine, Limits, NoTools, RunReport, RunRequest, ToolHost};

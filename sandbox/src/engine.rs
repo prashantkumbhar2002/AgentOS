@@ -573,7 +573,8 @@ impl Engine {
 }
 
 impl RunReport {
-    fn failed(outcome: Outcome) -> RunReport {
+    /// A report with nothing in it but the outcome.
+    pub(crate) fn failed(outcome: Outcome) -> RunReport {
         RunReport {
             outcome,
             value: None,
