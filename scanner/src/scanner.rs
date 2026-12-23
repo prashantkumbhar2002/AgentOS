@@ -141,6 +141,7 @@ impl Scanner {
             return Vec::new();
         }
         // Text inside a marker was redacted before. It is never a finding again.
+        // The markers are in text order and do not overlap.
         let markers: Vec<(usize, usize)> = if hits.matched(0) {
             self.marker
                 .find_iter(text)
@@ -158,20 +159,21 @@ impl Scanner {
             for captures in rule.regex.captures_iter(text) {
                 let whole = captures.get(0).expect("group 0 is the whole match");
                 let secret = captures.name(SECRET_GROUP).unwrap_or(whole);
-                let in_marker = markers
-                    .iter()
-                    .any(|&(start, end)| secret.start() < end && start < secret.end());
-                if secret.is_empty() || in_marker || self.allow.contains(secret.as_str()) {
+                if secret.is_empty() || self.allow.contains(secret.as_str()) {
                     continue;
                 }
+                let Some((start, end)) = around_markers(&markers, secret.start(), secret.end())
+                else {
+                    continue;
+                };
                 if let Some(check) = rule.check
                     && !check(text, whole.range(), secret.range())
                 {
                     continue;
                 }
                 candidates.push(Candidate {
-                    start: secret.start(),
-                    end: secret.end(),
+                    start,
+                    end,
                     rule: index,
                 });
             }
@@ -252,6 +254,30 @@ impl Scanner {
 
 fn custom_spec(rule: &CustomRule) -> (&str, Group, &str, Option<Check>) {
     (&rule.id, rule.group, &rule.pattern, None)
+}
+
+/// Fits a match to the markers it meets.
+///
+/// A match that lies inside one marker is `None`: that text was redacted
+/// before. Any other match stays, grown to cover each marker it cuts into, so
+/// no half of a marker is left behind. A marker next to a secret, or in the
+/// middle of one, must not hide the secret.
+///
+/// `markers` are in text order and do not overlap, so a binary search finds
+/// the first one that can matter.
+fn around_markers(markers: &[(usize, usize)], start: usize, end: usize) -> Option<(usize, usize)> {
+    let first = markers.partition_point(|&(_, marker_end)| marker_end <= start);
+    let mut span = (start, end);
+    for &(marker_start, marker_end) in &markers[first..] {
+        if marker_start >= end {
+            break;
+        }
+        if marker_start <= start && end <= marker_end {
+            return None;
+        }
+        span = (span.0.min(marker_start), span.1.max(marker_end));
+    }
+    Some(span)
 }
 
 /// A rule id is `[a-z][a-z0-9_]*`, so a marker can show it and no rule matches a marker.
@@ -464,5 +490,87 @@ mod tests {
     fn scanner_is_send_and_sync() {
         fn check<T: Send + Sync>() {}
         check::<Scanner>();
+    }
+
+    // ---- Review fixes: markers next to a secret, and slow inputs ----
+
+    fn builtin(groups: &[Group]) -> Scanner {
+        Scanner::new(&ScanConfig::default(), groups).unwrap()
+    }
+
+    #[test]
+    fn a_marker_next_to_a_secret_does_not_hide_it() {
+        let all = builtin(&Group::ALL);
+        for (text, expected) in [
+            (
+                "api_key=abcd1234&next=[REDACTED:jwt] x",
+                "api_key=[REDACTED:generic_assignment] x",
+            ),
+            (
+                "password=hunter2[REDACTED:email] x",
+                "password=[REDACTED:generic_assignment] x",
+            ),
+            (
+                "postgres://app:hunter2[REDACTED:x]@db/x",
+                "postgres://app:[REDACTED:url_credentials]@db/x",
+            ),
+        ] {
+            let once = all.redact(text).text.into_owned();
+            assert_eq!(once, expected);
+            // And the result is stable.
+            assert_eq!(all.redact(&once).text, once);
+        }
+    }
+
+    #[test]
+    fn a_marker_inside_a_key_block_does_not_hide_the_key() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n[REDACTED:email]\n{body}\n-----END PRIVATE KEY-----"
+        );
+        let out = builtin(&[Group::Secret]).redact(&text).text.into_owned();
+        assert_eq!(out, "[REDACTED:private_key]");
+    }
+
+    #[test]
+    fn a_finding_that_cuts_into_a_marker_takes_the_whole_marker() {
+        // The rule matches the last letters of the marker and the word after it.
+        let scanner = scanner(&[("tail", Group::Secret, r"mail\]secret")]);
+        let out = scanner
+            .redact("a [REDACTED:email]secret b")
+            .text
+            .into_owned();
+        assert_eq!(out, "a [REDACTED:tail] b");
+    }
+
+    /// Runs one scan and fails when it takes longer than the limit.
+    /// The limits are far above a linear scan in a debug build and far below a quadratic one.
+    fn assert_scans_within(scanner: &Scanner, text: &str, limit_ms: u128) {
+        let started = std::time::Instant::now();
+        let findings = scanner.scan(text);
+        let took = started.elapsed().as_millis();
+        assert!(
+            took < limit_ms,
+            "{} findings in {took} ms, limit {limit_ms} ms",
+            findings.len()
+        );
+    }
+
+    #[test]
+    fn many_key_headers_without_an_end_scan_in_linear_time() {
+        let text = "-----BEGIN PRIVATE KEY-----\n".repeat(400_000 / 28);
+        assert_scans_within(&builtin(&[Group::Secret]), &text, 1500);
+    }
+
+    #[test]
+    fn many_emails_without_a_space_scan_in_linear_time() {
+        let text = "a@b.co;".repeat(400_000 / 7);
+        assert_scans_within(&builtin(&Group::ALL), &text, 1500);
+    }
+
+    #[test]
+    fn many_markers_scan_in_linear_time() {
+        let text = "[REDACTED:x] a@b.co ".repeat(800_000 / 20);
+        assert_scans_within(&builtin(&Group::ALL), &text, 3000);
     }
 }

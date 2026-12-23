@@ -243,3 +243,18 @@ fn scan_reads_files_that_are_not_utf8() {
     assert_eq!(output.code, 2);
     assert_eq!(output.stdout, "");
 }
+
+#[test]
+fn redact_json_keeps_numbers_digit_for_digit() {
+    // Also in a build of this package alone, where no other crate turns on exact numbers.
+    let input = format!(
+        r#"{{"n":1.50,"big":12345678901234567890123,"e":1e3,"k":"{}"}}"#,
+        token()
+    );
+    let output = run(&["redact", "--json"], &input);
+    assert_eq!(
+        output.stdout,
+        "{\"big\":12345678901234567890123,\"e\":1e+3,\"k\":\"[REDACTED:github_token]\",\"n\":1.50}\n"
+    );
+    // `1e3` comes back as `1e+3`: the same number, with the sign of its exponent written out.
+}

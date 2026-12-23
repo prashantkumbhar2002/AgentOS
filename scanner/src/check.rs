@@ -93,17 +93,69 @@ pub(crate) fn is_placeholder(value: &str) -> bool {
     let Some(first) = value.chars().next() else {
         return true;
     };
-    value.starts_with('$')
+    is_variable_reference(value)
         || value.starts_with("{{")
         || value.starts_with("[REDACTED:")
         || (value.starts_with('<') && value.ends_with('>'))
-        // A call like `get_token()` is code, not a value.
-        || value.contains('(')
+        || is_call(value)
         || value.chars().all(|character| character == first)
         || PLACEHOLDER_WORDS
             .iter()
             .any(|word| value.eq_ignore_ascii_case(word))
 }
+
+/// `$NAME`, `${...}`, or `$(...)`. A password may start with `$` too, so the
+/// whole value must have one of these shapes.
+fn is_variable_reference(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('$') else {
+        return false;
+    };
+    if let Some(inner) = rest.strip_prefix('{') {
+        return inner.len() > 1 && inner.find('}') == Some(inner.len() - 1);
+    }
+    if rest.starts_with('(') {
+        return rest.len() > 2 && rest.ends_with(')');
+    }
+    let mut characters = rest.chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// A call like `get_token()` or `os.environ.get(KEY)`: a name, then brackets
+/// up to the end. It is code, not a value. A password may hold a bracket too.
+fn is_call(value: &str) -> bool {
+    let Some(open) = value.find('(') else {
+        return false;
+    };
+    let name = &value[..open];
+    value.ends_with(')')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | ':')
+        })
+}
+
+/// Whether a match is glued to a word on its left: an ASCII letter or digit
+/// stands directly before it. The letter of an escaped line break or tab
+/// (`\n` in serialized JSON) does not count.
+fn glued_to_a_word(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    let mut characters = before.chars().rev();
+    match characters.next() {
+        Some('n' | 'r' | 't') => characters.next() != Some('\\'),
+        Some(character) => character.is_ascii_alphanumeric(),
+        None => false,
+    }
+}
+
+/// How far back `email_context` reads. A fixed limit keeps the check linear
+/// on a long text with no spaces. No URL user part is this long.
+const LOOK_BACK: usize = 256;
 
 /// 13 to 19 digits, a first digit that a card network uses, and a valid Luhn checksum.
 pub(crate) fn payment_card(text: &str, _whole: Range<usize>, secret: Range<usize>) -> bool {
@@ -140,7 +192,11 @@ pub(crate) fn not_placeholder(text: &str, _whole: Range<usize>, secret: Range<us
 /// `password@host` inside a URL, and a remote like `git@host:path`.
 pub(crate) fn email_context(text: &str, _whole: Range<usize>, secret: Range<usize>) -> bool {
     // The stretch from the previous whitespace or quote up to the match.
-    let before = &text[..secret.start];
+    let mut window_start = secret.start.saturating_sub(LOOK_BACK);
+    while !text.is_char_boundary(window_start) {
+        window_start += 1;
+    }
+    let before = &text[window_start..secret.start];
     let stretch_start = before
         .rfind(|character: char| character.is_whitespace() || character == '"' || character == '\'')
         .map_or(0, |at| at + 1);
@@ -161,17 +217,13 @@ pub(crate) fn email_context(text: &str, _whole: Range<usize>, secret: Range<usiz
     !remote_path
 }
 
-/// 8 to 15 digits, and no letter or digit directly before the `+`.
+/// 8 to 15 digits, and no ASCII letter or digit directly before the `+`.
 pub(crate) fn phone_shape(text: &str, _whole: Range<usize>, secret: Range<usize>) -> bool {
     let digits = text[secret.clone()]
         .chars()
         .filter(char::is_ascii_digit)
         .count();
-    let glued_to_a_word = text[..secret.start]
-        .chars()
-        .next_back()
-        .is_some_and(char::is_alphanumeric);
-    (8..=15).contains(&digits) && !glued_to_a_word
+    (8..=15).contains(&digits) && !glued_to_a_word(text, secret.start)
 }
 
 #[cfg(test)]
@@ -244,6 +296,10 @@ mod tests {
             "{{ secret }}",
             "<your-key>",
             "get_token()",
+            "os.environ.get(KEY)",
+            "vault::read(path)",
+            "${DB_PASSWORD:-none}",
+            "$(cat_secret_file)",
             "xxxx",
             "****",
             "ChangeMe",
@@ -252,7 +308,20 @@ mod tests {
         ] {
             assert!(is_placeholder(value), "{value}");
         }
-        for value in ["hunter2", "abc123def", "x1x2", "<not closed", "a>"] {
+        for value in [
+            "hunter2",
+            "abc123def",
+            "x1x2",
+            "<not closed",
+            "a>",
+            // Real passwords that only look a little like code.
+            "pa(ss",
+            "Tr0ub(dor&3",
+            "f(x)y",
+            "$ecret!99",
+            "$2b$12$abcdefghijklmnopqrstuv",
+            "${open",
+        ] {
             assert!(!is_placeholder(value), "{value}");
         }
     }

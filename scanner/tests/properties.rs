@@ -176,3 +176,93 @@ fn the_secret_group_alone_leaves_personal_data() {
     }
     assert!(!redacted.contains(&planted()[2]));
 }
+
+// ---- The same values in harder surroundings ----
+
+/// One line per built-in rule, with the planted value of that line. The value
+/// or its context starts the line, so in a joined text a line break comes
+/// directly before it.
+fn lines() -> Vec<(String, String)> {
+    let v = planted();
+    let line = |template: &str, value: &String| (template.replace("{}", value), value.clone());
+    vec![
+        line("{}", &v[0]),
+        line("aws_secret_access_key = {}", &v[1]),
+        line("{}", &v[2]),
+        line("{}", &v[3]),
+        line("{}", &v[4]),
+        line("{}", &v[5]),
+        line("{}", &v[6]),
+        line("{}", &v[7]),
+        line("{}", &v[8]),
+        line(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            &v[9],
+        ),
+        line("{}", &v[10]),
+        line("postgres://app:{}@db.example.com/x", &v[11]),
+        line("Authorization: Bearer {}", &v[12]),
+        line("DB_PASSWORD={}", &v[13]),
+        line("{}", &v[14]),
+        line("{}", &v[15]),
+        line("{}", &v[16]),
+        line("{}", &v[17]),
+    ]
+}
+
+fn fired(scanner: &Scanner, text: &str) -> BTreeSet<String> {
+    scanner
+        .scan(text)
+        .into_iter()
+        .map(|finding| finding.rule)
+        .collect()
+}
+
+fn text_rules() -> BTreeSet<String> {
+    rule_ids()
+        .into_iter()
+        .filter(|id| *id != "generic_key_name")
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn every_rule_fires_at_the_start_of_a_line() {
+    let text: Vec<String> = lines().into_iter().map(|(line, _)| line).collect();
+    assert_eq!(fired(&all(), &text.join("\n")), text_rules());
+}
+
+#[test]
+fn every_rule_fires_in_serialized_json() {
+    // A tool result often holds a document as text. Its line breaks and quotes are escaped.
+    let text: Vec<String> = lines().into_iter().map(|(line, _)| line).collect();
+    let document = serde_json::json!({"stdout": text.join("\n"), "lines": text});
+    let serialized = document.to_string();
+    let scanner = all();
+    assert_eq!(fired(&scanner, &serialized), text_rules());
+
+    let redacted = scanner.redact(&serialized).text.into_owned();
+    for value in planted() {
+        assert!(!redacted.contains(&value), "survived: {}…", &value[..6]);
+    }
+    // Redaction left every escape whole, so the text is still a JSON document of the same shape.
+    let parsed: serde_json::Value = serde_json::from_str(&redacted).expect("still valid JSON");
+    assert_eq!(parsed["lines"].as_array().unwrap().len(), text.len());
+}
+
+#[test]
+fn every_rule_fires_next_to_letters_that_are_not_ascii() {
+    let scanner = all();
+    for (line, value) in lines() {
+        for (before, after) in [("トークンは", "です"), ("clé", "é")] {
+            let text = format!("{before}{line}{after}");
+            let redacted = scanner.redact(&text).text.into_owned();
+            assert!(
+                !redacted.contains(&value),
+                "survived in {before}…{after}: {}…",
+                &value[..6]
+            );
+            assert!(redacted.starts_with(before), "{redacted}");
+        }
+    }
+}

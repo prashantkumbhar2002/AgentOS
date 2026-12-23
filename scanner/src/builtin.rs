@@ -25,6 +25,35 @@ macro_rules! secret_name {
 /// The same names, for the JSON key check.
 pub(crate) const SECRET_NAME: &str = secret_name!();
 
+/// What may stand directly before a token that starts with letters a word can
+/// also hold, like `sk_` or `xapp`: the start of the text, a character that is
+/// not an ASCII letter or digit, or an escaped line break or tab. The token
+/// itself goes into the `secret` group, so the guard is not redacted.
+///
+/// `\b` cannot do this job. In serialized JSON a line break is the two
+/// characters `\` and `n`, and `n` is a word character. A letter that is not
+/// ASCII, like `は`, is one too.
+macro_rules! word_start {
+    () => {
+        r"(?:^|[^A-Za-z0-9]|\\[nrt])"
+    };
+}
+
+/// A quote as plain text holds it, or as serialized JSON holds it (`\"`). Optional.
+macro_rules! quote {
+    () => {
+        r#"\\?["']?"#
+    };
+}
+
+/// For a rule that reads a whole run of characters: skips an escaped line
+/// break or tab in front of the run, so its letter is not taken for a part of it.
+macro_rules! after_escape {
+    () => {
+        r"(?:\\[nrt]|(?-u:\b))"
+    };
+}
+
 const fn secret(id: &'static str, pattern: &'static str, check: Option<Check>) -> RuleSpec {
     RuleSpec {
         id,
@@ -44,78 +73,105 @@ const fn secret(id: &'static str, pattern: &'static str, check: Option<Check>) -
 /// so a vendor can grow a key without the rule going blind.
 pub(crate) const BUILTIN: &[RuleSpec] = &[
     // AKIA is a long-term key, ASIA a temporary one. ABIA and ACCA are service credentials.
+    // A key id holds capitals and digits only, so only those may not stand before it.
     secret(
         "aws_access_key_id",
-        r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b",
+        r"(?:^|[^A-Z0-9])(?P<secret>(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16})(?-u:\b)",
         None,
     ),
     // The key itself has no prefix: 40 base64 characters. Only its name gives it away.
+    // The second name form is the one in the JSON output of the AWS tools: `SecretAccessKey`.
     secret(
         "aws_secret_access_key",
-        r#"(?i)\baws[a-z0-9_.-]{0,20}secret[a-z0-9_.-]{0,20}["']?\s*[:=]\s*["']?(?P<secret>[A-Za-z0-9+/]{40})"#,
+        concat!(
+            r"(?i)(?:aws[a-z0-9_.-]{0,20}secret[a-z0-9_.-]{0,20}|secret[_-]?access[_-]?key)",
+            quote!(),
+            r"\s*[:=]\s*",
+            quote!(),
+            r"(?P<secret>[A-Za-z0-9+/]{40})"
+        ),
         None,
     ),
     // First form: a stateless installation token, `ghs_<app id>_<JWT>`.
     // Second form: prefix and 36 characters. GitHub says to plan for up to 255.
+    // These prefixes, and the ones of the next rules without a guard, do not
+    // occur inside words, so the token is found whatever stands before it.
     secret(
         "github_token",
-        r"\b(?:ghs_[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(?:ghp|gho|ghu|ghr|ghs)_[A-Za-z0-9]{36,255})",
+        r"(?:ghs_[A-Za-z0-9]+_eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|(?:ghp|gho|ghu|ghr|ghs)_[A-Za-z0-9]{36,255})",
         None,
     ),
     secret(
         "github_fine_grained_token",
-        r"\bgithub_pat_[A-Za-z0-9_]{36,255}",
+        r"github_pat_[A-Za-z0-9_]{36,255}",
         None,
     ),
     // Covers bot, user, app, workflow, and rotated tokens (`xoxe.xoxp-1-...`).
     secret(
         "slack_token",
-        r"\b(?:xox[abeoprs]|xapp|xwfp)[-.][A-Za-z0-9.-]{10,}",
+        concat!(
+            word_start!(),
+            r"(?P<secret>(?:xox[abeoprs]|xapp|xwfp)[-.][A-Za-z0-9.-]{10,})"
+        ),
         None,
     ),
     // Secret and restricted keys, also for organizations, and webhook signing secrets.
     secret(
         "stripe_key",
-        r"\b(?:(?:sk|rk)_(?:org_)?(?:live|test)_[A-Za-z0-9]{10,255}|whsec_[A-Za-z0-9]{24,})",
+        concat!(
+            word_start!(),
+            r"(?P<secret>(?:sk|rk)_(?:org_)?(?:live|test)_[A-Za-z0-9]{10,255}|whsec_[A-Za-z0-9]{24,})"
+        ),
         None,
     ),
-    secret("google_api_key", r"\bAIza[A-Za-z0-9_-]{35}", None),
+    secret("google_api_key", r"AIza[A-Za-z0-9_-]{35}", None),
     // `sk-ant-api03-`, `sk-ant-admin01-`, and later generations of the same shape.
     secret(
         "anthropic_api_key",
-        r"\bsk-ant-[a-z0-9]+-[A-Za-z0-9_-]{32,}",
+        r"sk-ant-[a-z0-9]+-[A-Za-z0-9_-]{32,}",
         None,
     ),
     // Every key form holds `T3BlbkFJ`, the base64 text of "OpenAI". It keeps
     // the rule away from other things that start with `sk-`.
     secret(
         "openai_api_key",
-        r"\bsk-(?:(?:proj|svcacct|admin|service)-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}",
+        r"sk-(?:(?:proj|svcacct|admin|service)-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}",
         None,
     ),
-    // First form: from BEGIN to END, whatever is between them.
+    // First form: from BEGIN to END. The part between them holds no run of
+    // five dashes, so a block ends at its own END and never runs into another
+    // header. That also keeps the scan linear on text with many headers.
     // Second form: a block that was cut off. BEGIN, then the base64 body as far
     // as it goes. `\\[nr]` is a line break in its escaped form, as JSON text holds it.
     secret(
         "private_key",
-        r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=\s]|\\[nr])+",
+        r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[^-]|-{1,4}[^-])*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=\s]|\\[nr])+",
         None,
     ),
     // Header and payload are JSON objects, so in base64url both start with `eyJ`.
     secret(
         "jwt",
-        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
         Some(jwt_header),
     ),
     // `scheme://user:password@host`. Only the password is the finding.
+    // Neither part holds a quote, a bracket, a backslash, `?`, or `#`. Without
+    // that, a URL with a port and an `@` later in the text would count:
+    // `"http://localhost:8080","to":"admin@example.com"`.
     secret(
         "url_credentials",
-        r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]*:(?P<secret>[^\s/@]+)@",
+        r#"(?i)[a-z][a-z0-9+.-]*://[^\s/:@"'<>\\`?#]*:(?P<secret>[^\s/@"'<>\\`?#]+)@"#,
         Some(not_placeholder),
     ),
     secret(
         "authorization_header",
-        r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
+        concat!(
+            r"(?i)authorization",
+            quote!(),
+            r"\s*[:=]\s*",
+            quote!(),
+            r"(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"
+        ),
         Some(not_placeholder),
     ),
     // ---- Generic: guesses from context ----
@@ -124,10 +180,15 @@ pub(crate) const BUILTIN: &[RuleSpec] = &[
     RuleSpec {
         id: "generic_assignment",
         group: Group::Generic,
+        // The value ends before an escaped line break or quote. Any other backslash is part of it.
         pattern: concat!(
-            r"(?i)\b[a-z0-9_.-]*(?:",
+            r"(?i)[a-z0-9_.-]*(?:",
             secret_name!(),
-            r#")["']?\s*[:=]\s*["']?(?P<secret>[^\s"',;]{6,})"#
+            r")",
+            quote!(),
+            r"\s*[:=]\s*",
+            quote!(),
+            r#"(?P<secret>(?:[^\s"',;\\]|\\[^nrt"'\s]){6,})"#
         ),
         check: Some(not_placeholder),
     },
@@ -135,14 +196,17 @@ pub(crate) const BUILTIN: &[RuleSpec] = &[
     RuleSpec {
         id: "high_entropy_string",
         group: Group::Generic,
-        pattern: r"[A-Za-z0-9+/_-]{32,}={0,2}",
+        pattern: r"(?:\\[nrt])?(?P<secret>[A-Za-z0-9+/_-]{32,}={0,2})",
         check: Some(high_entropy),
     },
     // ---- Personal data ----
     RuleSpec {
         id: "email",
         group: Group::Pii,
-        pattern: r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        pattern: concat!(
+            after_escape!(),
+            r"(?P<secret>[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?-u:\b)"
+        ),
         check: Some(email_context),
     },
     // International format only: `+`, a country code, then groups of digits.
@@ -156,7 +220,10 @@ pub(crate) const BUILTIN: &[RuleSpec] = &[
     RuleSpec {
         id: "payment_card",
         group: Group::Pii,
-        pattern: r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
+        pattern: concat!(
+            after_escape!(),
+            r"(?P<secret>[0-9](?:[ -]?[0-9]){12,18})(?-u:\b)"
+        ),
         check: Some(payment_card),
     },
 ];
@@ -520,5 +587,267 @@ mod tests {
         let mut sorted = groups.clone();
         sorted.sort();
         assert_eq!(groups, sorted);
+    }
+
+    // ---- Review fixes: what stands next to a secret ----
+
+    /// One value for every `secret` rule that starts with a fixed prefix, and
+    /// the id of its rule. Each value is put together at run time.
+    fn prefixed_secrets() -> Vec<(&'static str, String)> {
+        vec![
+            ("aws_access_key_id", "AKIAIOSFODNN7EXAMPLE".to_string()),
+            ("github_token", github_token()),
+            (
+                "github_fine_grained_token",
+                format!("github_pat_{}", "a1_".repeat(28)),
+            ),
+            (
+                "slack_token",
+                format!("xoxb-{}-{}", "1234567890", "a".repeat(24)),
+            ),
+            ("stripe_key", format!("sk_{}_{}", "live", "a1B2".repeat(6))),
+            ("google_api_key", format!("AIza{}abc", "a-_1".repeat(8))),
+            (
+                "anthropic_api_key",
+                format!("sk-ant-{}-{}", "api03", "c".repeat(40)),
+            ),
+            (
+                "openai_api_key",
+                format!(
+                    "sk-{}{}{}",
+                    "d".repeat(20),
+                    ["T3Blbk", "FJ"].concat(),
+                    "e".repeat(20)
+                ),
+            ),
+            ("jwt", JWT.to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_secret_is_found_after_an_escaped_line_break() {
+        // Serialized JSON holds a line break as the two characters `\` and `n`.
+        for (rule, value) in prefixed_secrets() {
+            for escape in [r"\n", r"\r\n", r"\t"] {
+                let text = format!("deploy key:{escape}{value}{escape}done");
+                assert_eq!(only(&text), [rule], "{rule} after {escape}");
+                assert_eq!(
+                    redacted(&text),
+                    format!("deploy key:{escape}[REDACTED:{rule}]{escape}done"),
+                    "{rule} after {escape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_is_found_next_to_letters_that_are_not_ascii() {
+        for (rule, value) in prefixed_secrets() {
+            for (before, after) in [("トークンは", "です"), ("clé", "é"), ("密钥", "。")]
+            {
+                let text = format!("{before}{value}{after}");
+                assert_eq!(
+                    redacted(&text),
+                    format!("{before}[REDACTED:{rule}]{after}"),
+                    "{rule} in {before}…{after}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_is_found_after_an_underscore() {
+        for (rule, value) in prefixed_secrets() {
+            assert_eq!(only(&format!("MY_{value}")), [rule], "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_prefix_inside_a_word_is_not_a_secret() {
+        for clean in [
+            "task_test_configuration",
+            "disk_live_migration1",
+            "dropboxapp.example.com.internal",
+            "XAKIAIOSFODNN7EXAMPLE",
+        ] {
+            assert!(only(clean).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn named_secrets_are_found_in_escaped_json() {
+        let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        // A serialized credentials file, and the same as serialized JSON inside a string.
+        let file = format!(
+            r"[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = {key}\n"
+        );
+        assert_eq!(only(&file), ["aws_access_key_id", "aws_secret_access_key"]);
+        let nested = format!(r#"{{\"aws_secret_access_key\":\"{key}\"}}"#);
+        assert_eq!(
+            redacted(&nested),
+            r#"{\"aws_secret_access_key\":\"[REDACTED:aws_secret_access_key]\"}"#
+        );
+
+        let http = r"GET / HTTP/1.1\r\nAuthorization: Bearer abcdefgh12345678\r\nHost: x";
+        assert_eq!(
+            redacted(http),
+            r"GET / HTTP/1.1\r\nAuthorization: Bearer [REDACTED:authorization_header]\r\nHost: x"
+        );
+        let nested = r#"{\"Authorization\":\"Bearer abcdefgh12345678\"}"#;
+        assert_eq!(
+            redacted(nested),
+            r#"{\"Authorization\":\"Bearer [REDACTED:authorization_header]\"}"#
+        );
+    }
+
+    #[test]
+    fn aws_secret_key_is_found_under_its_json_name() {
+        // The shape of `aws iam create-access-key` output.
+        let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let text = format!(
+            r#"{{"AccessKey":{{"AccessKeyId":"AKIAIOSFODNN7EXAMPLE","SecretAccessKey":"{key}"}}}}"#
+        );
+        assert_eq!(
+            redacted(&text),
+            r#"{"AccessKey":{"AccessKeyId":"[REDACTED:aws_access_key_id]","SecretAccessKey":"[REDACTED:aws_secret_access_key]"}}"#
+        );
+        assert_eq!(
+            only(&format!("secret_access_key: {key}")),
+            ["aws_secret_access_key"]
+        );
+    }
+
+    #[test]
+    fn url_credentials_stay_inside_one_url() {
+        // A port, and an `@` later in the text, are not a user and a password.
+        for clean in [
+            r#"{"server":"http://localhost:8080","contact":"admin@example.com"}"#,
+            r#"{"registry":"https://registry.npmjs.org:443","pkg":"@types/node"}"#,
+            "<http://localhost:3000> <admin@example.com>",
+            "`http://localhost:3000` mail `a@example.com`",
+            "http://localhost:8080?to=admin@example.com",
+            "http://localhost:8080#admin@example.com",
+        ] {
+            assert!(only(clean).is_empty(), "{clean}");
+            assert_eq!(redacted(clean), clean);
+        }
+    }
+
+    #[test]
+    fn url_password_may_hold_odd_characters() {
+        for (text, expected) in [
+            (
+                "postgres://app:pa(ss@db/x",
+                "postgres://app:[REDACTED:url_credentials]@db/x",
+            ),
+            (
+                "postgres://app:$ecret!99@db/x",
+                "postgres://app:[REDACTED:url_credentials]@db/x",
+            ),
+            (
+                "ß postgres://app:hunter2@db/x",
+                "ß postgres://app:[REDACTED:url_credentials]@db/x",
+            ),
+        ] {
+            assert_eq!(redacted(text), expected);
+        }
+    }
+
+    #[test]
+    fn generic_and_pii_rules_work_in_escaped_text() {
+        // Each finding ends where the escaped line break starts, so the text stays valid.
+        for (text, expected) in [
+            (
+                r"x\nDB_PASSWORD=hunter2-value\nPORT=1",
+                r"x\nDB_PASSWORD=[REDACTED:generic_assignment]\nPORT=1",
+            ),
+            (
+                r#"{\"password\":\"hunter2-value\"}"#,
+                r#"{\"password\":\"[REDACTED:generic_assignment]\"}"#,
+            ),
+            (
+                r"to:\njane.doe@example.com\nbye",
+                r"to:\n[REDACTED:email]\nbye",
+            ),
+            (
+                r"card:\n4111 1111 1111 1111\nbye",
+                r"card:\n[REDACTED:payment_card]\nbye",
+            ),
+            (
+                r"call:\n+1 (415) 555-0132\nbye",
+                r"call:\n[REDACTED:phone_number]\nbye",
+            ),
+            (
+                r"blob:\nZx8Qp2Lm9Vr4Tn7Kc1Hs6Wd3Jf0Bg5Ya\nbye",
+                r"blob:\n[REDACTED:high_entropy_string]\nbye",
+            ),
+        ] {
+            assert_eq!(redacted_all(text), expected);
+        }
+    }
+
+    #[test]
+    fn generic_and_pii_rules_work_next_to_letters_that_are_not_ascii() {
+        for (text, expected) in [
+            (
+                "連絡先はjane.doe@example.comです",
+                "連絡先は[REDACTED:email]です",
+            ),
+            (
+                "電話は+1 (415) 555-0132です",
+                "電話は[REDACTED:phone_number]です",
+            ),
+            (
+                "カードは4111 1111 1111 1111です",
+                "カードは[REDACTED:payment_card]です",
+            ),
+        ] {
+            assert_eq!(redacted_all(text), expected);
+        }
+        assert_eq!(
+            only_all("パスワードDB_PASSWORD=hunter2-value"),
+            ["generic_assignment"]
+        );
+    }
+
+    #[test]
+    fn a_password_with_a_backslash_is_redacted_whole() {
+        assert_eq!(
+            redacted_all(r"DB_PASSWORD=ab\cdefgh x"),
+            "DB_PASSWORD=[REDACTED:generic_assignment] x"
+        );
+    }
+
+    #[test]
+    fn real_passwords_are_not_taken_for_code() {
+        for text in [
+            "DB_PASSWORD=Tr0ub(dor&3",
+            "password: $2b$12$abcdefghijklmnopqrstuv",
+            "DB_PASSWORD=$ecret!99",
+        ] {
+            assert_eq!(only_all(text), ["generic_assignment"], "{text}");
+        }
+        for clean in [
+            "token = get_token()",
+            "password = os.environ.get(KEY)",
+            "DB_PASSWORD=${DB_PASSWORD}",
+            "DB_PASSWORD=${DB_PASSWORD:-none}",
+            "DB_PASSWORD=$DB_PASSWORD",
+            "DB_PASSWORD=$(cat_secret_file)",
+        ] {
+            assert!(only_all(clean).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn a_private_key_block_does_not_run_past_another_header() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+        let block = format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----");
+        // A header that is only mentioned, then a note, then a real block.
+        let text = format!("docs name -----BEGIN PRIVATE KEY----- (note) then:\n{block}\nend");
+        let out = redacted(&text);
+        assert!(!out.contains(body), "{out}");
+        assert!(out.contains("(note) then:"), "{out}");
+        assert!(out.ends_with("[REDACTED:private_key]\nend"), "{out}");
     }
 }
