@@ -3,9 +3,7 @@
 //! The library has no network code and prints nothing.
 #![forbid(unsafe_code)]
 
-// The rule table of the next commits is the first user of the checks.
 mod builtin;
-#[allow(dead_code)]
 mod check;
 mod config;
 mod error;

@@ -1,7 +1,9 @@
 //! The built-in rule table.
 
 use crate::Group;
-use crate::check::{Check, jwt_header, not_placeholder};
+use crate::check::{
+    Check, email_context, high_entropy, jwt_header, not_placeholder, payment_card, phone_shape,
+};
 
 /// One built-in rule, before its pattern is compiled.
 pub(crate) struct RuleSpec {
@@ -12,6 +14,18 @@ pub(crate) struct RuleSpec {
     /// Confirms a match. `None` accepts every match.
     pub check: Option<Check>,
 }
+
+/// Names that mark a value as a secret. A macro, so `concat!` can build a pattern from it.
+macro_rules! secret_name {
+    () => {
+        r"password|passwd|secret[_-]?key|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?"
+    };
+}
+
+/// The same names, for the JSON key check.
+// JSON redaction (the next commits) is the first reader.
+#[allow(dead_code)]
+pub(crate) const SECRET_NAME: &str = secret_name!();
 
 const fn secret(id: &'static str, pattern: &'static str, check: Option<Check>) -> RuleSpec {
     RuleSpec {
@@ -106,6 +120,47 @@ pub(crate) const BUILTIN: &[RuleSpec] = &[
         r#"(?i)\bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"#,
         Some(not_placeholder),
     ),
+    // ---- Generic: guesses from context ----
+    // `name = value` or `"name": "value"`, where the name ends with a word from
+    // `secret_name!`. So `max_tokens` and `tokenizer` do not count.
+    RuleSpec {
+        id: "generic_assignment",
+        group: Group::Generic,
+        pattern: concat!(
+            r"(?i)\b[a-z0-9_.-]*(?:",
+            secret_name!(),
+            r#")["']?\s*[:=]\s*["']?(?P<secret>[^\s"',;]{6,})"#
+        ),
+        check: Some(not_placeholder),
+    },
+    // A long run of base64 characters. The entropy check drops words, paths, and hex.
+    RuleSpec {
+        id: "high_entropy_string",
+        group: Group::Generic,
+        pattern: r"[A-Za-z0-9+/_-]{32,}={0,2}",
+        check: Some(high_entropy),
+    },
+    // ---- Personal data ----
+    RuleSpec {
+        id: "email",
+        group: Group::Pii,
+        pattern: r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        check: Some(email_context),
+    },
+    // International format only: `+`, a country code, then groups of digits.
+    RuleSpec {
+        id: "phone_number",
+        group: Group::Pii,
+        pattern: r"\+[1-9][0-9]{0,3}(?:[ .-]?\(?[0-9]{1,4}\)?){1,5}",
+        check: Some(phone_shape),
+    },
+    // 13 to 19 digits, with single spaces or dashes between them.
+    RuleSpec {
+        id: "payment_card",
+        group: Group::Pii,
+        pattern: r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
+        check: Some(payment_card),
+    },
 ];
 
 #[cfg(test)]
@@ -344,5 +399,128 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), count);
+    }
+
+    // ---- Generic and personal-data rules ----
+
+    fn all() -> Scanner {
+        Scanner::new(&ScanConfig::default(), &Group::ALL).unwrap()
+    }
+
+    fn only_all(text: &str) -> Vec<String> {
+        all()
+            .scan(text)
+            .into_iter()
+            .map(|finding| finding.rule)
+            .collect()
+    }
+
+    fn redacted_all(text: &str) -> String {
+        all().redact(text).text.into_owned()
+    }
+
+    #[test]
+    fn generic_assignment() {
+        assert_eq!(
+            redacted_all("DB_PASSWORD=hunter2"),
+            "DB_PASSWORD=[REDACTED:generic_assignment]"
+        );
+        assert_eq!(
+            redacted_all(r#""api_key": "abc123def""#),
+            r#""api_key": "[REDACTED:generic_assignment]""#
+        );
+        assert_eq!(
+            redacted_all("client-secret: s3cr3t-value"),
+            "client-secret: [REDACTED:generic_assignment]"
+        );
+        for clean in [
+            "max_tokens: 4096",
+            "tokenizer = gpt2-large",
+            "secret_name: prod-db",
+            "password = ${DB_PASSWORD}",
+            "token = get_token()",
+            "PWD=/home/user/project",
+            "the password: it is long",
+            "password: abc",
+        ] {
+            assert!(only_all(clean).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn high_entropy_string() {
+        assert_eq!(
+            only_all("key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY end"),
+            ["high_entropy_string"]
+        );
+        assert!(only_all("da39a3ee5e6b4b0d3255bfef95601890afd80709").is_empty());
+        assert!(only_all("src/components/agents/RotateApiKeyDialog.tsx").is_empty());
+    }
+
+    #[test]
+    fn email() {
+        assert_eq!(
+            redacted_all("mail jane.doe+x@example.co.uk now"),
+            "mail [REDACTED:email] now"
+        );
+        assert!(only_all("user@localhost").is_empty());
+        assert!(only_all("git@github.com:org/repo.git").is_empty());
+    }
+
+    #[test]
+    fn url_password_keeps_its_host() {
+        assert_eq!(
+            redacted_all("postgres://app:hunter2@db.example.com/x"),
+            "postgres://app:[REDACTED:url_credentials]@db.example.com/x"
+        );
+    }
+
+    #[test]
+    fn phone_number() {
+        assert_eq!(
+            redacted_all("call +1 (415) 555-0132 now"),
+            "call [REDACTED:phone_number] now"
+        );
+        assert_eq!(only_all("+44 20 7946 0958"), ["phone_number"]);
+        for clean in ["UTC+0530", "2+2=4", "x+12345678901", "+1"] {
+            assert!(only_all(clean).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn payment_card() {
+        assert_eq!(
+            redacted_all("card 4111 1111 1111 1111 ok"),
+            "card [REDACTED:payment_card] ok"
+        );
+        assert_eq!(only_all("4111-1111-1111-1111"), ["payment_card"]);
+        for clean in [
+            "1703318400000",
+            "4111 1111 1111 1112",
+            "id 12345678901234567890123",
+        ] {
+            assert!(only_all(clean).is_empty(), "{clean}");
+        }
+    }
+
+    #[test]
+    fn a_token_in_an_assignment_takes_the_secret_rule() {
+        let found = all().scan(&format!("GITHUB_TOKEN={}", github_token()));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rule, "github_token");
+    }
+
+    #[test]
+    fn secret_group_alone_ignores_generic_and_pii() {
+        assert!(only("DB_PASSWORD=hunter2 jane@example.com 4111 1111 1111 1111").is_empty());
+    }
+
+    #[test]
+    fn groups_are_in_table_order() {
+        // Secret rules come first, so they win a tie inside one finding.
+        let groups: Vec<Group> = BUILTIN.iter().map(|spec| spec.group).collect();
+        let mut sorted = groups.clone();
+        sorted.sort();
+        assert_eq!(groups, sorted);
     }
 }
