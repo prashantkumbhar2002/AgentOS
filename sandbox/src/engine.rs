@@ -169,6 +169,9 @@ impl CallOutcome {
     }
 }
 
+/// The answer to one tool call: the tool's value, its failure, or a stop of the whole run.
+pub type ToolAnswer = Result<Result<serde_json::Value, ToolFailure>, Interrupted>;
+
 /// The way out of the sandbox: the one thing a script can do outside itself.
 pub trait ToolHost: Send {
     /// Blocks until the tool answers, the run's total time ends, or the run is cancelled.
@@ -309,8 +312,6 @@ struct RunState {
     requests: mpsc::Sender<(String, serde_json::Value)>,
     answers: mpsc::Receiver<ToolAnswer>,
 }
-
-type ToolAnswer = Result<Result<serde_json::Value, ToolFailure>, Interrupted>;
 
 impl RunState {
     /// Stops the run. The trap unwinds the guest, so a script cannot catch it.

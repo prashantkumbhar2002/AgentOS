@@ -8,11 +8,12 @@ pub mod api;
 pub mod config;
 pub mod engine;
 pub mod log;
+pub mod server;
 pub mod tools;
 mod watch;
 
 pub use engine::{
     CallOutcome, CancelToken, Engine, EngineError, FailureKind, Interrupted, Limits, NoTools,
-    Outcome, RunReport, RunRequest, ScriptError, ToolCallRecord, ToolFailure, ToolHost,
+    Outcome, RunReport, RunRequest, ScriptError, ToolAnswer, ToolCallRecord, ToolFailure, ToolHost,
 };
 pub use watch::RunClock;

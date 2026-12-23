@@ -1558,6 +1558,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "mcp-gateway",
  "scanner",
  "serde",
  "serde_json",
