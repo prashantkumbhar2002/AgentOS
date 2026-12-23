@@ -36,6 +36,23 @@ pub struct AuditRecord {
     pub detail: Option<String>,
 }
 
+/// How often one scan rule matched in one part of a call. It never holds a matched value.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FindingSummary {
+    #[serde(rename = "where")]
+    pub place: Place,
+    pub rule: String,
+    pub count: u32,
+}
+
+/// The part of a call that a finding was in.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    Arguments,
+    Result,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {

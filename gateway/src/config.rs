@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use scanner::{CustomRule, Group};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -18,6 +19,7 @@ pub struct Config {
     pub timeouts: TimeoutConfig,
     pub retry: RetryConfig,
     pub shutdown: ShutdownConfig,
+    pub scan: ScanSection,
     /// Settings for single tools. The key is the exact tool name.
     pub tools: HashMap<String, ToolConfig>,
 }
@@ -108,6 +110,87 @@ impl Default for ShutdownConfig {
     fn default() -> Self {
         ShutdownConfig { grace_ms: 2000 }
     }
+}
+
+/// What the gateway scans for secrets and personal data, and what it does with a finding.
+///
+/// `disable`, `allow`, and `rules` are the scanner's own settings. The
+/// `scanner` command reads the same three keys from this table.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanSection {
+    /// Rule ids to turn off.
+    pub disable: Vec<String>,
+    /// Exact values that are never findings.
+    pub allow: Vec<String>,
+    /// Rules added to the built-in ones.
+    pub rules: Vec<CustomRule>,
+    pub audit: ScanAudit,
+    pub results: ScanResults,
+    pub arguments: ScanArguments,
+}
+
+/// The audit log never holds what these groups find. An empty list turns the redaction off.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanAudit {
+    pub groups: Vec<Group>,
+}
+
+impl Default for ScanAudit {
+    fn default() -> Self {
+        ScanAudit {
+            groups: Group::ALL.to_vec(),
+        }
+    }
+}
+
+/// Tool results on their way to the client.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanResults {
+    pub action: ScanAction,
+    pub groups: Vec<Group>,
+}
+
+impl Default for ScanResults {
+    fn default() -> Self {
+        // Only known formats by default. A guess that is wrong would damage
+        // text the model reads, and personal data is what many tools are for.
+        ScanResults {
+            action: ScanAction::Redact,
+            groups: vec![Group::Secret],
+        }
+    }
+}
+
+/// Tool arguments on their way to the server.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanArguments {
+    pub action: ScanAction,
+    pub groups: Vec<Group>,
+}
+
+impl Default for ScanArguments {
+    fn default() -> Self {
+        // Off by default: many tools need a token in their arguments to work.
+        ScanArguments {
+            action: ScanAction::Off,
+            groups: vec![Group::Secret],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanAction {
+    /// Do not scan.
+    Off,
+    /// Replace each finding with a marker and let the message pass.
+    Redact,
+    /// Answer with an error in place of the message.
+    Block,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -335,5 +418,87 @@ mod tests {
             format!("{error:#}").contains("/no/such/gateway.toml"),
             "error: {error:#}"
         );
+    }
+
+    // ---- [scan] ----
+
+    #[test]
+    fn scan_defaults() {
+        let scan = Config::from_toml("").unwrap().scan;
+        assert_eq!(
+            scan.audit.groups,
+            [Group::Secret, Group::Generic, Group::Pii]
+        );
+        assert_eq!(scan.results.action, ScanAction::Redact);
+        assert_eq!(scan.results.groups, [Group::Secret]);
+        assert_eq!(scan.arguments.action, ScanAction::Off);
+        assert_eq!(scan.arguments.groups, [Group::Secret]);
+        assert!(scan.disable.is_empty() && scan.allow.is_empty() && scan.rules.is_empty());
+    }
+
+    #[test]
+    fn scan_section_reads_every_key() {
+        let scan = Config::from_toml(
+            r#"
+            [scan]
+            disable = ["phone_number"]
+            allow = ["AKIAIOSFODNN7EXAMPLE"]
+
+            [[scan.rules]]
+            id = "emp"
+            group = "pii"
+            pattern = 'EMP-\d{6}'
+
+            [scan.audit]
+            groups = []
+
+            [scan.results]
+            action = "block"
+
+            [scan.arguments]
+            action = "redact"
+            groups = ["secret", "pii"]
+            "#,
+        )
+        .unwrap()
+        .scan;
+        assert_eq!(scan.disable, ["phone_number"]);
+        assert_eq!(scan.allow, ["AKIAIOSFODNN7EXAMPLE"]);
+        assert_eq!(scan.rules.len(), 1);
+        assert_eq!(scan.rules[0].id, "emp");
+        assert_eq!(scan.rules[0].group, Group::Pii);
+        assert_eq!(scan.rules[0].pattern, r"EMP-\d{6}");
+        assert!(scan.audit.groups.is_empty());
+        assert_eq!(scan.results.action, ScanAction::Block);
+        assert_eq!(scan.arguments.action, ScanAction::Redact);
+        assert_eq!(scan.arguments.groups, [Group::Secret, Group::Pii]);
+    }
+
+    #[test]
+    fn a_partial_target_keeps_its_other_default() {
+        let scan = Config::from_toml("[scan.results]\ngroups = [\"pii\"]")
+            .unwrap()
+            .scan;
+        assert_eq!(scan.results.action, ScanAction::Redact);
+        assert_eq!(scan.results.groups, [Group::Pii]);
+
+        let scan = Config::from_toml("[scan.arguments]\naction = \"block\"")
+            .unwrap()
+            .scan;
+        assert_eq!(scan.arguments.action, ScanAction::Block);
+        assert_eq!(scan.arguments.groups, [Group::Secret]);
+    }
+
+    #[test]
+    fn scan_section_rejects_unknown_keys_and_values() {
+        for bad in [
+            "[scan]\ndisabel = []",
+            "[scan.results]\naction = \"drop\"",
+            "[scan.audit]\ngroups = [\"other\"]",
+            "[scan.audit]\naction = \"off\"",
+            "[[scan.rules]]\nid = \"emp\"\ngroup = \"pii\"\npatern = \"x\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
     }
 }

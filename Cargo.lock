@@ -484,6 +484,7 @@ dependencies = [
  "clap",
  "nix",
  "regex",
+ "scanner",
  "serde",
  "serde_json",
  "tempfile",

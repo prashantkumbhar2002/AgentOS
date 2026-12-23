@@ -10,6 +10,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
 nix = { version = "0.32.0", features = ["signal"] }
 regex = "1.13.2"
+scanner = { version = "0.1.0", path = "../scanner" }
 serde = { version = "1.0.230", features = ["derive"] }
 # `arbitrary_precision` keeps every number as the text it arrived in, so a
 # message the gateway re-serializes keeps large and decimal numbers exact.

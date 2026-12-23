@@ -11,3 +11,4 @@ pub mod message;
 pub mod policy;
 pub mod proxy;
 pub mod runtime;
+pub mod scan;
