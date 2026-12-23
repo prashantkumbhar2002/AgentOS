@@ -4,10 +4,18 @@
 #![forbid(unsafe_code)]
 
 // The rule table of the next commits is the first user of the checks.
+mod builtin;
 #[allow(dead_code)]
 mod check;
+mod config;
+mod error;
+mod scanner;
 
 use serde::{Deserialize, Serialize};
+
+pub use config::{CustomRule, ScanConfig};
+pub use error::Error;
+pub use scanner::{Redacted, Scanner};
 
 /// What kind of data a rule finds.
 ///
